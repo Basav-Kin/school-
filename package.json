@@ -1,0 +1,23 @@
+{
+  "name": "school-erp-monorepo",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "backend",
+    "frontend"
+  ],
+  "scripts": {
+    "build": "npm --prefix frontend run build",
+    "build:frontend": "npm --prefix frontend run build",
+    "dev": "test -f frontend/dist/index.html || npm --prefix frontend run build; PORT=3000 node backend/src/server.js",
+    "start": "node backend/src/server.js",
+    "lint": "npm --prefix frontend run build && node --check backend/src/server.js"
+  },
+  "dependencies": {
+    "framer-motion": "^15.0.3",
+    "gsap": "^3.15.1",
+    "qrcode": "^1.5.4",
+    "three": "^0.188.0"
+  }
+}

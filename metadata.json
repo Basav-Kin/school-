@@ -1,0 +1,8 @@
+{
+  "name": "B.T. Shahani Navin Hind English Primary School",
+  "description": "Maharashtra State Board school management ERP and Smart Learning Academy.",
+  "requestFramePermissions": [],
+  "capabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

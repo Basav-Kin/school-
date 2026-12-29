@@ -1,0 +1,10 @@
+{
+  "name": "School ERP",
+  "short_name": "SchoolERP",
+  "description": "Maharashtra State Board School Management ERP (Standards 1–12).",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#F8FAFC",
+  "theme_color": "#2563EB",
+  "icons": []
+}
