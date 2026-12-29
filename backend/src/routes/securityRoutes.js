@@ -11,7 +11,7 @@ import {
   requireRole,
   verifyPassword,
 } from '../auth.js'
-import { hashInviteToken, validatePasswordPolicy } from '../rootAdmin.js'
+import { hashInviteToken, isRootAdminUser, validatePasswordPolicy } from '../rootAdmin.js'
 import {
   buildOtpAuthUri,
   generateBase32Secret,
@@ -347,24 +347,36 @@ router.post('/sessions/:id/revoke', requireParentMode, (req, res) => {
 
 // ---------- ADMIN: PASSWORD RESET REQUEST QUEUE (ZERO COST) ----------
 
-router.get('/admin/reset-requests', requireRole('Admin'), (_req, res) => {
+router.get('/admin/reset-requests', requireRole('Admin'), (req, res) => {
+  const isRoot = isRootAdminUser(req.user.id)
   const rows = db.prepare(`
     SELECT r.id, r.identifier, r.note, r.status, r.expires_at, r.used_at, r.created_at,
            u.full_name, u.email, ro.name AS role_name
     FROM password_reset_requests r
     LEFT JOIN users u ON u.id = r.user_id
     LEFT JOIN roles ro ON ro.id = u.role_id
+    WHERE (? = 1 OR (COALESCE(u.is_root_admin, 0) = 0 AND COALESCE(ro.name, '') != 'Admin'))
     ORDER BY CASE WHEN r.status = 'Pending' THEN 0 ELSE 1 END, r.id DESC
     LIMIT 50
-  `).all()
+  `).all(isRoot ? 1 : 0)
   return res.json({ requests: rows })
 })
 
 router.post('/admin/reset-requests/:id/issue', requireRole('Admin'), (req, res) => {
   const id = Number(req.params.id)
-  const row = db.prepare('SELECT id, user_id, status FROM password_reset_requests WHERE id = ?').get(id)
+  const row = db.prepare(`
+    SELECT r.id, r.user_id, r.status, u.is_root_admin, ro.name AS role_name
+    FROM password_reset_requests r
+    LEFT JOIN users u ON u.id = r.user_id
+    LEFT JOIN roles ro ON ro.id = u.role_id
+    WHERE r.id = ?
+  `).get(id)
   if (!row || !row.user_id) return res.status(404).json({ error: 'No active user linked to this reset request.' })
   if (row.status === 'Completed') return res.status(409).json({ error: 'Already completed.' })
+  if ((row.is_root_admin === 1 || row.role_name === 'Admin') && !isRootAdminUser(req.user.id)) {
+    logAudit(req.user.id, 'PASSWORD_RESET_BLOCKED', 'password_reset_requests', id, `Attempted admin/root reset target_user=${row.user_id}`)
+    return res.status(403).json({ error: 'Only the Root Admin can issue password reset links for Admin accounts.' })
+  }
 
   const rawToken = crypto.randomBytes(32).toString('base64url')
   const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString().replace('T', ' ').slice(0, 19)
@@ -388,6 +400,17 @@ router.post('/admin/reset-requests/:id/issue', requireRole('Admin'), (req, res) 
 
 router.patch('/admin/reset-requests/:id/reject', requireRole('Admin'), (req, res) => {
   const id = Number(req.params.id)
+  const target = db.prepare(`
+    SELECT r.id, u.is_root_admin, ro.name AS role_name
+    FROM password_reset_requests r
+    LEFT JOIN users u ON u.id = r.user_id
+    LEFT JOIN roles ro ON ro.id = u.role_id
+    WHERE r.id = ?
+  `).get(id)
+  if (!target) return res.status(404).json({ error: 'Pending request not found.' })
+  if ((target.is_root_admin === 1 || target.role_name === 'Admin') && !isRootAdminUser(req.user.id)) {
+    return res.status(403).json({ error: 'Only the Root Admin can reject password reset requests for Admin accounts.' })
+  }
   const r = db.prepare("UPDATE password_reset_requests SET status = 'Rejected' WHERE id = ? AND status = 'Pending'").run(id)
   if (!r.changes) return res.status(404).json({ error: 'Pending request not found.' })
   logAudit(req.user.id, 'PASSWORD_RESET_REJECTED', 'password_reset_requests', id, 'Rejected by Admin')

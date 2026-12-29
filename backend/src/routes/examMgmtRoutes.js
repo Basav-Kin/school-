@@ -552,7 +552,7 @@ router.get('/hall-tickets/:examId', (req, res) => {
 })
 
 // Tie-aware Rank List & Sync to School Toppers
-router.get('/rank-list', (req, res) => {
+router.get('/rank-list', requireRole('Admin', 'Teacher'), (req, res) => {
   const examId = req.query.exam_id ? Number(req.query.exam_id) : null
   const divisionId = req.query.division_id ? Number(req.query.division_id) : null
   const conds = []

@@ -39,8 +39,8 @@ export default function Login({ onLogin, onBack }) {
   const [forgotTab, setForgotTab] = useState('request') // 'request' | 'totp'
   const [forgotNote, setForgotNote] = useState('')
   const [forgotCode, setForgotCode] = useState('')
-  const [email, setEmail] = useState('root@school.local')
-  const [password, setPassword] = useState('RootAdmin@123')
+  const [email, setEmail] = useState('')
+  const [password, setPassword] = useState('')
   const [fullName, setFullName] = useState('')
   const [phone, setPhone] = useState('')
   const [error, setError] = useState('')
@@ -450,7 +450,7 @@ export default function Login({ onLogin, onBack }) {
             />
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
               <label className="muted">Password</label>
-              {mode === 'login' && (
+              {import.meta.env.DEV && mode === 'login' && (
                 <button
                   type="button"
                   className="link-btn"
@@ -468,7 +468,7 @@ export default function Login({ onLogin, onBack }) {
           </form>
         )}
 
-        {mode === 'login' && (
+        {import.meta.env.DEV && mode === 'login' && (
           <div style={{ marginTop: 18, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
             <div className="muted" style={{ marginBottom: 8 }}>Quick fill demo role (3 primary roles):</div>
             <div className="row-gap">

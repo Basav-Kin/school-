@@ -11,9 +11,18 @@ import {
   requireParentMode,
   requireRole,
 } from '../auth.js'
+import { hasModuleAction, isRootAdminUser } from '../rootAdmin.js'
 
 const router = Router()
 router.use(requireAuth)
+
+function requireAdminModule(moduleKey, action) {
+  return (req, res, next) => {
+    if (req.user?.role !== 'Admin') return res.status(403).json({ error: 'Admin access required.' })
+    if (isRootAdminUser(req.user.id) || hasModuleAction(req.user.id, moduleKey, action)) return next()
+    return res.status(403).json({ error: `Permission denied: requires ${moduleKey}.${action}` })
+  }
+}
 
 function deriveGrade(pct) {
   const row = db
@@ -242,7 +251,7 @@ router.get('/students', async (req, res) => {
 })
 
 // Bulk Student Import via CSV (Admin only)
-router.post('/students/import-csv', requireRole('Admin'), (req, res) => {
+router.post('/students/import-csv', requireRole('Admin'), requireAdminModule('students', 'add'), (req, res) => {
   const csv = String(req.body?.csv || '').trim()
   if (!csv) return res.status(400).json({ error: 'CSV content is required.' })
   const lines = csv.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
@@ -286,7 +295,7 @@ router.post('/students/import-csv', requireRole('Admin'), (req, res) => {
 })
 
 // Certificates (Bonafide, Leaving Certificate, ID Card)
-router.post('/certificates', requireRole('Admin'), (req, res) => {
+router.post('/certificates', requireRole('Admin'), requireAdminModule('students', 'add'), (req, res) => {
   const studentId = Number(req.body?.student_id)
   const certType = String(req.body?.cert_type || '')
   if (!Number.isInteger(studentId) || !['Bonafide', 'Leaving Certificate', 'ID Card'].includes(certType)) {
@@ -580,7 +589,7 @@ router.get('/fees', requireParentMode, (req, res) => {
   return res.status(403).json({ error: 'Forbidden' })
 })
 
-router.post('/fees', requireRole('Admin'), (req, res) => {
+router.post('/fees', requireRole('Admin'), requireAdminModule('fees', 'add'), (req, res) => {
   const { student_id, fee_category_id, title, amount, concession = 0, due_date } = req.body || {}
   const sid = Number(student_id)
   const catId = Number(fee_category_id)
@@ -635,7 +644,7 @@ router.get('/fees/:id/receipt', requireRole('Admin', 'Parent'), requireParentMod
 })
 
 // Staff & Notices & Messages & Digital School Diary
-router.get('/staff', requireRole('Admin'), (_req, res) => {
+router.get('/staff', requireRole('Admin'), requireAdminModule('teachers', 'view'), (_req, res) => {
   const rows = db.prepare(`
     SELECT u.id, u.email, u.full_name, u.phone, r.name AS role_name, sp.designation, sp.qualification, sp.joining_date, sp.monthly_salary
     FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN staff_profiles sp ON sp.user_id = u.id
@@ -673,10 +682,13 @@ router.get('/messages', (req, res) => {
 })
 
 router.get('/messages/contacts', (req, res) => {
+  const isParent = req.user.role === 'Parent'
   const rows = db.prepare(`
     SELECT u.id, u.full_name, r.name AS role_name
     FROM users u JOIN roles r ON r.id = u.role_id
-    WHERE u.id != ? ORDER BY r.name, u.full_name
+    WHERE u.id != ? AND u.is_active = 1
+      ${isParent ? "AND r.name IN ('Admin', 'Teacher')" : ''}
+    ORDER BY r.name, u.full_name
   `).all(req.user.id)
   return res.json({ contacts: rows })
 })
@@ -686,6 +698,14 @@ router.post('/messages', (req, res) => {
   const studentId = req.body?.student_id ? Number(req.body.student_id) : null
   const body = String(req.body?.body || '').trim().slice(0, 1000)
   if (!Number.isInteger(recipientId) || !body) return res.status(400).json({ error: 'Recipient and message required.' })
+  const recipient = db.prepare('SELECT u.id, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ? AND u.is_active = 1').get(recipientId)
+  if (!recipient) return res.status(404).json({ error: 'Recipient not found.' })
+  if (req.user.role === 'Parent' && recipient.role_name === 'Parent') {
+    return res.status(403).json({ error: 'Parents cannot message other parents directly.' })
+  }
+  if (studentId && !canAccessStudent(req.user, studentId)) {
+    return res.status(403).json({ error: 'Access denied for this student.' })
+  }
   const r = db.prepare('INSERT INTO messages (sender_id, recipient_id, student_id, body) VALUES (?, ?, ?, ?)').run(req.user.id, recipientId, studentId, body)
   return res.status(201).json({ id: r.lastInsertRowid })
 })
@@ -733,7 +753,7 @@ router.patch('/admissions/:id', requireRole('Admin'), (req, res) => {
 })
 
 // Audit Logs (Admin only)
-router.get('/audit-logs', requireRole('Admin'), (_req, res) => {
+router.get('/audit-logs', requireRole('Admin'), requireAdminModule('settings', 'view'), (_req, res) => {
   const rows = db.prepare(`
     SELECT a.*, u.full_name AS actor_name, u.email AS actor_email
     FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id

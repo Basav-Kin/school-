@@ -249,7 +249,7 @@ export const globalIpLimiter = buildLimiter({
 
 export const authBurstLimiter = buildLimiter({
   windowMs: 15 * 60 * 1000,
-  max: 25,
+  max: Number(process.env.AUTH_RATE_LIMIT_MAX || 120),
   message: 'Too many authentication attempts. Please try again in 15 minutes.',
 })
 
