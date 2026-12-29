@@ -683,14 +683,19 @@ router.put('/slots/:id', requireRole('Admin'), (req, res) => {
 })
 
 // Full Teacher-wise Timetable details (Mon-Sat, free periods, workload, subjects, classes, overlaps)
-router.get('/teacher/:id', (req, res) => {
+router.get('/teacher/:id', requireRole('Admin', 'Teacher'), (req, res) => {
   const teacherId = Number(req.params.id)
   if (!Number.isInteger(teacherId)) return res.status(400).json({ error: 'Invalid teacher id.' })
   if (req.user.role === 'Teacher' && req.user.id !== teacherId) {
     return res.status(403).json({ error: 'Teachers can only view their own timetable.' })
   }
 
-  const teacher = db.prepare('SELECT id, full_name, email, phone FROM users WHERE id = ?').get(teacherId)
+  const teacher = db.prepare(`
+    SELECT u.id, u.full_name, u.email, u.phone
+    FROM users u
+    JOIN roles r ON r.id = u.role_id
+    WHERE u.id = ? AND r.name = 'Teacher'
+  `).get(teacherId)
   if (!teacher) return res.status(404).json({ error: 'Teacher not found.' })
 
   const slots = getAllSlots().filter((s) => s.teacher_user_id === teacherId)
