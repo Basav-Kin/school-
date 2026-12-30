@@ -685,21 +685,29 @@ router.get('/parents', async (req, res) => {
   return res.json({ parents })
 })
 
-router.post('/parents/link', requireModulePermission('Students', 'edit'), (req, res) => {
+router.post('/parents/link', requireModulePermission('Students', 'edit'), async (req, res) => {
   const parentUserId = Number(req.body?.parent_user_id)
   const studentId = Number(req.body?.student_id)
   const relationship = String(req.body?.relationship || 'Parent').trim()
   if (!Number.isInteger(parentUserId) || !Number.isInteger(studentId)) {
     return res.status(400).json({ error: 'Valid parent and student required.' })
   }
-  db.prepare('INSERT OR REPLACE INTO parent_students (parent_user_id, student_id, relationship) VALUES (?, ?, ?)')
-    .run(parentUserId, studentId, relationship)
+  if (isPgConfigured()) {
+    await pgQuery(
+      `INSERT INTO parent_students (parent_user_id, student_id, relationship) VALUES ($1, $2, $3)
+       ON CONFLICT(parent_user_id, student_id) DO UPDATE SET relationship = EXCLUDED.relationship`,
+      [parentUserId, studentId, relationship]
+    )
+  } else {
+    db.prepare('INSERT OR REPLACE INTO parent_students (parent_user_id, student_id, relationship) VALUES (?, ?, ?)')
+      .run(parentUserId, studentId, relationship)
+  }
   logAudit(req.user.id, 'PARENT_LINK', 'parent_students', studentId, `parent=${parentUserId} rel=${relationship}`)
   return res.json({ ok: true })
 })
 
 // 6. Assign Class, Division & Roll Number (preserves log)
-router.post('/assign-class', requireModulePermission('Students', 'edit'), (req, res) => {
+router.post('/assign-class', requireModulePermission('Students', 'edit'), async (req, res) => {
   const studentId = Number(req.body?.student_id)
   const divisionId = Number(req.body?.division_id)
   const rollNo = req.body?.roll_no ? Number(req.body.roll_no) : null
@@ -707,7 +715,22 @@ router.post('/assign-class', requireModulePermission('Students', 'edit'), (req, 
   if (!Number.isInteger(studentId) || !Number.isInteger(divisionId)) {
     return res.status(400).json({ error: 'Valid student_id and division_id required.' })
   }
-
+  if (isPgConfigured()) {
+    const cur = await pgGet("SELECT * FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [studentId])
+    const activeYearId = cur?.academic_year_id || (await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
+    if (cur) {
+      await pgQuery('UPDATE student_enrollments SET division_id = $1, roll_no = COALESCE($2, roll_no) WHERE id = $3', [divisionId, rollNo, cur.id])
+    } else {
+      await pgQuery("INSERT INTO student_enrollments (student_id, academic_year_id, division_id, roll_no, status) VALUES ($1, $2, $3, $4, 'Active')", [studentId, activeYearId, divisionId, rollNo])
+    }
+    await pgQuery(
+      `INSERT INTO student_promotions_log (student_id, action_type, from_academic_year_id, to_academic_year_id, from_division_id, to_division_id, remarks, performed_by)
+       VALUES ($1, 'Division Transfer', $2, $3, $4, $5, $6, $7)`,
+      [studentId, cur?.academic_year_id || null, activeYearId, cur?.division_id || null, divisionId, remarks, req.user.id]
+    ).catch(() => {})
+    logAudit(req.user.id, 'STUDENT_CLASS_ASSIGN', 'student_enrollments', studentId, `div=${divisionId} roll=${rollNo ?? '-'}`)
+    return res.json({ ok: true })
+  }
   const cur = db.prepare("SELECT * FROM student_enrollments WHERE student_id = ? AND status = 'Active' LIMIT 1").get(studentId)
   const activeYearId = cur?.academic_year_id ||
     db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
@@ -730,7 +753,7 @@ router.post('/assign-class', requireModulePermission('Students', 'edit'), (req, 
 })
 
 // 7. Bulk / Individual Student Promotion (preserves previous academic-year record!)
-router.post('/promote', requireModulePermission('Students', 'approve'), (req, res) => {
+router.post('/promote', requireModulePermission('Students', 'approve'), async (req, res) => {
   const studentIds = Array.isArray(req.body?.student_ids) ? req.body.student_ids.map(Number).filter(Number.isInteger) : []
   const toYearId = Number(req.body?.to_academic_year_id)
   const toDivisionId = Number(req.body?.to_division_id)
@@ -738,7 +761,18 @@ router.post('/promote', requireModulePermission('Students', 'approve'), (req, re
   if (studentIds.length === 0 || !Number.isInteger(toYearId) || !Number.isInteger(toDivisionId)) {
     return res.status(400).json({ error: 'Select students, target academic year, and target division.' })
   }
-
+  if (isPgConfigured()) {
+    let promoted = 0
+    for (const sid of studentIds) {
+      const cur = await pgGet("SELECT * FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [sid])
+      if (cur) await pgQuery("UPDATE student_enrollments SET status = 'Completed' WHERE id = $1", [cur.id])
+      await pgQuery("INSERT INTO student_enrollments (student_id, academic_year_id, division_id, roll_no, status) VALUES ($1, $2, $3, NULL, 'Active')", [sid, toYearId, toDivisionId])
+      await pgQuery(`INSERT INTO student_promotions_log (student_id, action_type, from_academic_year_id, to_academic_year_id, from_division_id, to_division_id, remarks, performed_by) VALUES ($1, 'Promotion', $2, $3, $4, $5, $6, $7)`, [sid, cur?.academic_year_id || null, toYearId, cur?.division_id || null, toDivisionId, remarks, req.user.id]).catch(() => {})
+      promoted += 1
+    }
+    logAudit(req.user.id, 'STUDENT_BULK_PROMOTE', 'student_enrollments', null, `count=${promoted} toYear=${toYearId} toDiv=${toDivisionId}`)
+    return res.json({ ok: true, promoted })
+  }
   let promoted = 0
   for (const sid of studentIds) {
     const cur = db.prepare("SELECT * FROM student_enrollments WHERE student_id = ? AND status = 'Active' LIMIT 1").get(sid)
@@ -757,7 +791,19 @@ router.post('/promote', requireModulePermission('Students', 'approve'), (req, re
   return res.json({ ok: true, promoted })
 })
 
-router.get('/promotions-log', (_req, res) => {
+router.get('/promotions-log', async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT pl.*, s.full_name AS student_name, s.reg_no, fay.name AS from_year, tay.name AS to_year,
+             fst.label || '-' || fd.name AS from_class, tst.label || '-' || td.name AS to_class, u.full_name AS performed_by_name
+      FROM student_promotions_log pl JOIN students s ON s.id = pl.student_id
+      LEFT JOIN academic_years fay ON fay.id = pl.from_academic_year_id LEFT JOIN academic_years tay ON tay.id = pl.to_academic_year_id
+      LEFT JOIN divisions fd ON fd.id = pl.from_division_id LEFT JOIN standards fst ON fst.id = fd.standard_id
+      LEFT JOIN divisions td ON td.id = pl.to_division_id LEFT JOIN standards tst ON tst.id = td.standard_id
+      LEFT JOIN users u ON u.id = pl.performed_by ORDER BY pl.id DESC LIMIT 100
+    `).catch(() => [])
+    return res.json({ history: rows })
+  }
   const rows = db.prepare(`
     SELECT pl.*, s.full_name AS student_name, s.reg_no,
            fay.name AS from_year, tay.name AS to_year,
@@ -779,8 +825,19 @@ router.get('/promotions-log', (_req, res) => {
 })
 
 // 8. Student Documents (linked to secure_files; Teachers scoped to assigned classes)
-router.get('/documents', (req, res) => {
+router.get('/documents', async (req, res) => {
   const sid = req.query.student_id ? Number(req.query.student_id) : null
+  if (isPgConfigured()) {
+    const conds = []
+    const params = []
+    if (sid) { params.push(sid); conds.push(`sd.student_id = $${params.length}`) }
+    const rows = await pgAll(`
+      SELECT sd.*, s.full_name AS student_name, s.reg_no, u.full_name AS verified_by_name
+      FROM student_documents sd JOIN students s ON s.id = sd.student_id LEFT JOIN users u ON u.id = sd.verified_by
+      ${conds.length ? `WHERE ${conds.join(' AND ')}` : ''} ORDER BY sd.id DESC
+    `, params).catch(() => [])
+    return res.json({ documents: rows })
+  }
   const teacherDivs = req.user.role === 'Teacher' ? getTeacherDivisionIds(req.user.id) : null
   if (teacherDivs && teacherDivs.length === 0) return res.json({ documents: [] })
   const conds = []
@@ -802,7 +859,7 @@ router.get('/documents', (req, res) => {
   return res.json({ documents: rows })
 })
 
-router.post('/documents', requireModulePermission('Students', 'add'), (req, res) => {
+router.post('/documents', requireModulePermission('Students', 'add'), async (req, res) => {
   const sid = Number(req.body?.student_id)
   const docType = String(req.body?.doc_type || '').trim()
   const docName = String(req.body?.doc_name || '').trim()
@@ -810,6 +867,14 @@ router.post('/documents', requireModulePermission('Students', 'add'), (req, res)
   const notes = String(req.body?.notes || '').trim().slice(0, 200)
   if (!Number.isInteger(sid) || !docType) {
     return res.status(400).json({ error: 'Student and document type are required.' })
+  }
+  if (isPgConfigured()) {
+    const r = await pgGet(
+      `INSERT INTO student_documents (student_id, file_id, doc_type, doc_name) VALUES ($1, $2, $3, $4) RETURNING id`,
+      [sid, fileId, docType, docName]
+    )
+    logAudit(req.user.id, 'STUDENT_DOC_UPLOAD', 'student_documents', r?.id, `${docType} student=${sid}`)
+    return res.status(201).json({ ok: true, id: Number(r?.id) })
   }
   const r = db.prepare(`
     INSERT INTO student_documents (student_id, file_id, doc_type, doc_name, notes, uploaded_by)
@@ -819,13 +884,17 @@ router.post('/documents', requireModulePermission('Students', 'add'), (req, res)
   return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
 })
 
-router.patch('/documents/:id/verify', requireModulePermission('Students', 'approve'), (req, res) => {
+router.patch('/documents/:id/verify', requireModulePermission('Students', 'approve'), async (req, res) => {
   const id = Number(req.params.id)
-  const verified = req.body?.verified ? 1 : 0
-  db.prepare("UPDATE student_documents SET verified = ?, verified_by = ?, verified_at = datetime('now') WHERE id = ?")
-    .run(verified, req.user.id, id)
+  const verified = Boolean(req.body?.verified)
+  if (isPgConfigured()) {
+    await pgQuery('UPDATE student_documents SET verified = $1, verified_by = $2, verified_at = NOW() WHERE id = $3', [verified, req.user.id, id])
+  } else {
+    db.prepare("UPDATE student_documents SET verified = ?, verified_by = ?, verified_at = datetime('now') WHERE id = ?")
+      .run(verified ? 1 : 0, req.user.id, id)
+  }
   logAudit(req.user.id, 'STUDENT_DOC_VERIFY', 'student_documents', id, `verified=${verified}`)
-  return res.json({ ok: true, verified })
+  return res.json({ ok: true, verified: verified ? 1 : 0 })
 })
 
 // 10. Student Attendance & Academic Progress Summary (Teachers scoped to assigned classes)
