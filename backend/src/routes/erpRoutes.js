@@ -1,13 +1,14 @@
 import crypto from 'node:crypto'
 import { Router } from 'express'
 import { db } from '../db.js'
-import { isPgConfigured, pgAll, pgGet } from '../pgDb.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import {
   canAccessStudent,
   canAccessStudentPg,
   getParentStudentIds,
   getParentStudentIdsPg,
   getTeacherDivisionIds,
+  getTeacherDivisionIdsPg,
   logAudit,
   requireAuth,
   requireParentMode,
@@ -297,13 +298,21 @@ router.post('/students/import-csv', requireRole('Admin'), requireAdminModule('st
 })
 
 // Certificates (Bonafide, Leaving Certificate, ID Card)
-router.post('/certificates', requireRole('Admin'), requireAdminModule('students', 'add'), (req, res) => {
+router.post('/certificates', requireRole('Admin'), requireAdminModule('students', 'add'), async (req, res) => {
   const studentId = Number(req.body?.student_id)
   const certType = String(req.body?.cert_type || '')
   if (!Number.isInteger(studentId) || !['Bonafide', 'Leaving Certificate', 'ID Card'].includes(certType)) {
     return res.status(400).json({ error: 'Valid student_id and cert_type are required.' })
   }
   const certNo = `CERT-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+  if (isPgConfigured()) {
+    const row = await pgGet(
+      'INSERT INTO certificates (student_id, cert_type, cert_no, issued_by) VALUES ($1, $2, $3, $4) RETURNING id',
+      [studentId, certType, certNo, Number(req.user.id)]
+    )
+    logAudit(req.user.id, 'CERTIFICATE_ISSUE', 'certificates', row?.id, `${certType} for student ${studentId}`)
+    return res.status(201).json({ id: row?.id, cert_no: certNo, cert_type: certType })
+  }
   const r = db
     .prepare('INSERT INTO certificates (student_id, cert_type, cert_no, issued_by) VALUES (?, ?, ?, ?)')
     .run(studentId, certType, certNo, req.user.id)
@@ -311,8 +320,23 @@ router.post('/certificates', requireRole('Admin'), requireAdminModule('students'
   return res.status(201).json({ id: r.lastInsertRowid, cert_no: certNo, cert_type: certType })
 })
 
-router.get('/certificates', (req, res) => {
+router.get('/certificates', async (req, res) => {
   const sid = Number(req.query.student_id)
+  if (isPgConfigured()) {
+    if (req.user.role === 'Parent') {
+      const childIds = await getParentStudentIdsPg(req.user.id)
+      if (!childIds.length) return res.json({ certificates: [] })
+      const rows = await pgAll(
+        `SELECT c.*, s.full_name AS student_name, s.reg_no FROM certificates c JOIN students s ON s.id = c.student_id WHERE c.student_id = ANY($1::bigint[]) ORDER BY c.issued_at DESC`,
+        [childIds]
+      )
+      return res.json({ certificates: rows })
+    }
+    const rows = sid && Number.isInteger(sid)
+      ? await pgAll('SELECT c.*, s.full_name AS student_name, s.reg_no FROM certificates c JOIN students s ON s.id = c.student_id WHERE c.student_id = $1 ORDER BY c.issued_at DESC', [sid])
+      : await pgAll('SELECT c.*, s.full_name AS student_name, s.reg_no FROM certificates c JOIN students s ON s.id = c.student_id ORDER BY c.issued_at DESC')
+    return res.json({ certificates: rows })
+  }
   if (req.user.role === 'Parent') {
     const childIds = getParentStudentIds(req.user.id)
     if (!childIds.length) return res.json({ certificates: [] })
@@ -328,8 +352,41 @@ router.get('/certificates', (req, res) => {
 })
 
 // Timetable
-router.get('/timetable', (req, res) => {
+router.get('/timetable', async (req, res) => {
   let divisionId = Number(req.query.division_id)
+  if (isPgConfigured()) {
+    if (req.user.role === 'Parent') {
+      const ids = await getParentStudentIdsPg(req.user.id)
+      const sid = Number(req.query.student_id) || ids[0]
+      if (!sid || !(await canAccessStudentPg(req.user, sid))) return res.json({ timetable: [] })
+      const enr = await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [sid])
+      divisionId = enr?.division_id
+    }
+    const rows = divisionId
+      ? await pgAll(
+          `SELECT t.*, sub.name AS subject_name, u.full_name AS teacher_name, r.name AS room_name, st.label AS standard_label, d.name AS division_name
+           FROM timetables t
+           JOIN subjects sub ON sub.id = t.subject_id
+           JOIN users u ON u.id = t.teacher_user_id
+           LEFT JOIN rooms r ON r.id = t.room_id
+           JOIN divisions d ON d.id = t.division_id
+           JOIN standards st ON st.id = d.standard_id
+           WHERE t.division_id = $1
+           ORDER BY t.id`,
+          [divisionId]
+        )
+      : await pgAll(
+          `SELECT t.*, sub.name AS subject_name, u.full_name AS teacher_name, r.name AS room_name, st.label AS standard_label, d.name AS division_name
+           FROM timetables t
+           JOIN subjects sub ON sub.id = t.subject_id
+           JOIN users u ON u.id = t.teacher_user_id
+           LEFT JOIN rooms r ON r.id = t.room_id
+           JOIN divisions d ON d.id = t.division_id
+           JOIN standards st ON st.id = d.standard_id
+           ORDER BY st.std_number, d.name, t.id`
+        )
+    return res.json({ timetable: rows })
+  }
   if (req.user.role === 'Parent') {
     const sid = Number(req.query.student_id) || getParentStudentIds(req.user.id)[0]
     if (!sid || !canAccessStudent(req.user, sid)) return res.json({ timetable: [] })
@@ -361,7 +418,38 @@ router.get('/timetable', (req, res) => {
 })
 
 // Attendance (Teacher strictly scoped to assigned classes)
-router.get('/attendance', (req, res) => {
+router.get('/attendance', async (req, res) => {
+  if (isPgConfigured()) {
+    if (req.user.role === 'Parent') {
+      const ids = await getParentStudentIdsPg(req.user.id)
+      const sid = Number(req.query.student_id) || ids[0]
+      if (!sid || !(await canAccessStudentPg(req.user, sid))) return res.json({ attendance: [] })
+      const rows = await pgAll(
+        `SELECT a.id, a.date, st.name AS status, s.full_name AS student_name
+         FROM attendance a JOIN attendance_statuses st ON st.id = a.status_id JOIN students s ON s.id = a.student_id
+         WHERE a.student_id = $1 ORDER BY a.date DESC`,
+        [sid]
+      )
+      return res.json({ attendance: rows })
+    }
+    if (req.user.role === 'Teacher') {
+      const divIds = await getTeacherDivisionIdsPg(req.user.id)
+      if (!divIds.length) return res.json({ attendance: [] })
+      const rows = await pgAll(
+        `SELECT a.id, a.date, st.name AS status, s.full_name AS student_name, s.id AS student_id
+         FROM attendance a JOIN attendance_statuses st ON st.id = a.status_id JOIN students s ON s.id = a.student_id
+         WHERE a.division_id = ANY($1::int[]) ORDER BY a.date DESC, s.full_name LIMIT 100`,
+        [divIds]
+      )
+      return res.json({ attendance: rows })
+    }
+    const rows = await pgAll(
+      `SELECT a.id, a.date, st.name AS status, s.full_name AS student_name, s.id AS student_id
+       FROM attendance a JOIN attendance_statuses st ON st.id = a.status_id JOIN students s ON s.id = a.student_id
+       ORDER BY a.date DESC, s.full_name LIMIT 100`
+    )
+    return res.json({ attendance: rows })
+  }
   if (req.user.role === 'Parent') {
     const sid = Number(req.query.student_id) || getParentStudentIds(req.user.id)[0]
     if (!sid || !canAccessStudent(req.user, sid)) return res.json({ attendance: [] })
@@ -396,12 +484,39 @@ router.get('/attendance', (req, res) => {
   return res.json({ attendance: rows })
 })
 
-router.post('/attendance', requireRole('Admin', 'Teacher'), (req, res) => {
+router.post('/attendance', requireRole('Admin', 'Teacher'), async (req, res) => {
   const studentId = Number(req.body?.student_id)
   const date = String(req.body?.date || '').trim()
   const statusName = String(req.body?.status || '')
   if (!Number.isInteger(studentId) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return res.status(400).json({ error: 'Valid student_id and date are required.' })
+  }
+  if (isPgConfigured()) {
+    if (!(await canAccessStudentPg(req.user, studentId))) {
+      return res.status(403).json({ error: 'Forbidden: student is not in your assigned classes.' })
+    }
+    const statusRow = await pgGet('SELECT id FROM attendance_statuses WHERE name = $1', [statusName])
+    if (!statusRow) return res.status(400).json({ error: 'Invalid attendance status.' })
+    const enr = await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [studentId])
+    if (!enr) return res.status(400).json({ error: 'Active enrollment not found.' })
+    await pgQuery(
+      `INSERT INTO attendance (student_id, division_id, date, status_id, marked_by)
+       VALUES ($1, $2, $3, $4, $5)
+       ON CONFLICT (student_id, date) DO UPDATE SET status_id = EXCLUDED.status_id, marked_by = EXCLUDED.marked_by`,
+      [studentId, enr.division_id, date, statusRow.id, Number(req.user.id)]
+    )
+    if (statusName === 'Absent') {
+      const stu = await pgGet('SELECT full_name FROM students WHERE id = $1', [studentId])
+      const parents = await pgAll('SELECT parent_user_id FROM parent_students WHERE student_id = $1', [studentId])
+      for (const p of parents) {
+        await pgQuery(
+          'INSERT INTO messages (sender_id, recipient_id, student_id, body) VALUES ($1, $2, $3, $4)',
+          [Number(req.user.id), Number(p.parent_user_id), studentId, `Attendance Alert: ${stu?.full_name || 'Student'} was marked Absent on ${date}. Please contact the class teacher if needed.`]
+        ).catch(() => {})
+      }
+    }
+    logAudit(req.user.id, 'ATTENDANCE_MARK', 'attendance', studentId, `${date}: ${statusName}`)
+    return res.status(201).json({ ok: true })
   }
   if (!canAccessStudent(req.user, studentId)) {
     return res.status(403).json({ error: 'Forbidden: student is not in your assigned classes.' })
@@ -440,8 +555,59 @@ function getTeacherHomeworkPairs(teacherId) {
   return [...m.values()]
 }
 
+async function getTeacherHomeworkPairsPg(teacherId) {
+  const tt = await pgAll('SELECT DISTINCT division_id, subject_id FROM timetables WHERE teacher_user_id = $1', [Number(teacherId)]).catch(() => [])
+  const ta = await pgAll('SELECT DISTINCT division_id, subject_id FROM teacher_assignments WHERE teacher_user_id = $1 AND COALESCE(is_active, TRUE) = TRUE', [Number(teacherId)]).catch(() => [])
+  const m = new Map()
+  for (const r of [...tt, ...ta]) m.set(`${r.division_id}:${r.subject_id}`, { division_id: Number(r.division_id), subject_id: Number(r.subject_id) })
+  return [...m.values()]
+}
+
 // Homework (strictly matched to teacher's timetable/assignments when assigned)
-router.get('/homework', (req, res) => {
+router.get('/homework', async (req, res) => {
+  if (isPgConfigured()) {
+    if (req.user.role === 'Parent') {
+      const ids = await getParentStudentIdsPg(req.user.id)
+      const sid = Number(req.query.student_id) || ids[0]
+      if (!sid || !(await canAccessStudentPg(req.user, sid))) return res.json({ homework: [] })
+      const enr = await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [sid])
+      if (!enr?.division_id) return res.json({ homework: [] })
+      const rows = await pgAll(
+        `SELECT h.*, sub.name AS subject_name, u.full_name AS teacher_name, sf.original_name AS file_name
+         FROM homework h JOIN subjects sub ON sub.id = h.subject_id JOIN users u ON u.id = h.teacher_user_id
+         LEFT JOIN secure_files sf ON sf.id = h.file_id
+         WHERE h.division_id = $1 ORDER BY h.due_date DESC`,
+        [enr.division_id]
+      )
+      return res.json({ homework: rows })
+    }
+    if (req.user.role === 'Teacher') {
+      const pairs = await getTeacherHomeworkPairsPg(req.user.id)
+      if (!pairs.length) return res.json({ homework: [] })
+      const params = []
+      const clauses = pairs.map((p) => {
+        params.push(p.division_id, p.subject_id)
+        return `(h.division_id = $${params.length - 1} AND h.subject_id = $${params.length})`
+      })
+      const rows = await pgAll(
+        `SELECT h.*, sub.name AS subject_name, u.full_name AS teacher_name, st.label AS standard_label, d.name AS division_name, sf.original_name AS file_name
+         FROM homework h JOIN subjects sub ON sub.id = h.subject_id JOIN users u ON u.id = h.teacher_user_id
+         JOIN divisions d ON d.id = h.division_id JOIN standards st ON st.id = d.standard_id
+         LEFT JOIN secure_files sf ON sf.id = h.file_id
+         WHERE (${clauses.join(' OR ')}) ORDER BY h.due_date DESC`,
+        params
+      )
+      return res.json({ homework: rows })
+    }
+    const rows = await pgAll(
+      `SELECT h.*, sub.name AS subject_name, u.full_name AS teacher_name, st.label AS standard_label, d.name AS division_name, sf.original_name AS file_name
+       FROM homework h JOIN subjects sub ON sub.id = h.subject_id JOIN users u ON u.id = h.teacher_user_id
+       JOIN divisions d ON d.id = h.division_id JOIN standards st ON st.id = d.standard_id
+       LEFT JOIN secure_files sf ON sf.id = h.file_id
+       ORDER BY h.due_date DESC`
+    )
+    return res.json({ homework: rows })
+  }
   if (req.user.role === 'Parent') {
     const sid = Number(req.query.student_id) || getParentStudentIds(req.user.id)[0]
     if (!sid || !canAccessStudent(req.user, sid)) return res.json({ homework: [] })
@@ -488,13 +654,28 @@ router.get('/homework', (req, res) => {
   return res.json({ homework: rows })
 })
 
-router.post('/homework', requireRole('Admin', 'Teacher'), (req, res) => {
+router.post('/homework', requireRole('Admin', 'Teacher'), async (req, res) => {
   const { division_id, subject_id, title, instructions, due_date, file_id } = req.body || {}
   if (!division_id || !subject_id || !title || !instructions || !due_date) {
     return res.status(400).json({ error: 'All homework fields are required.' })
   }
   const divId = Number(division_id)
   const subId = Number(subject_id)
+  if (isPgConfigured()) {
+    if (req.user.role === 'Teacher') {
+      const pairs = await getTeacherHomeworkPairsPg(req.user.id)
+      if (!pairs.some((p) => p.division_id === divId && p.subject_id === subId)) {
+        return res.status(403).json({ error: 'Forbidden: you can only assign homework for your dedicated timetable classes and subjects.' })
+      }
+    }
+    const row = await pgGet(
+      `INSERT INTO homework (division_id, subject_id, teacher_user_id, title, instructions, due_date, file_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      [divId, subId, Number(req.user.id), String(title).trim(), String(instructions).trim(), String(due_date).trim(), file_id ? Number(file_id) : null]
+    )
+    logAudit(req.user.id, 'HOMEWORK_CREATE', 'homework', row?.id, title)
+    return res.status(201).json({ id: row?.id })
+  }
   if (req.user.role === 'Teacher') {
     const pairs = getTeacherHomeworkPairs(req.user.id)
     const allowed = pairs.some((p) => p.division_id === divId && p.subject_id === subId)
@@ -511,7 +692,39 @@ router.post('/homework', requireRole('Admin', 'Teacher'), (req, res) => {
 })
 
 // Exams & Marks (BCNF: grade & pct derived dynamically from grade_scales!)
-router.get('/marks', (req, res) => {
+router.get('/marks', async (req, res) => {
+  if (isPgConfigured()) {
+    const scales = await pgAll('SELECT grade_label, min_pct, max_pct FROM grade_scales ORDER BY min_pct DESC').catch(() => [])
+    const derivePgGrade = (pct) => scales.find((s) => pct >= Number(s.min_pct) && pct <= Number(s.max_pct))?.grade_label || 'N/A'
+    let rows
+    if (req.user.role === 'Parent') {
+      const ids = await getParentStudentIdsPg(req.user.id)
+      const sid = Number(req.query.student_id) || ids[0]
+      if (!sid || !(await canAccessStudentPg(req.user, sid))) return res.json({ marks: [] })
+      rows = await pgAll(
+        `SELECT m.*, e.name AS exam_name, COALESCE(et.name, '') AS exam_type_name, sub.name AS subject_name, s.full_name AS student_name
+         FROM exam_marks m JOIN exams e ON e.id = m.exam_id LEFT JOIN exam_types et ON et.id = e.exam_type_id
+         JOIN subjects sub ON sub.id = m.subject_id JOIN students s ON s.id = m.student_id
+         WHERE m.student_id = $1 ORDER BY e.start_date DESC, sub.name`,
+        [sid]
+      )
+    } else {
+      rows = await pgAll(
+        `SELECT m.*, e.name AS exam_name, COALESCE(et.name, '') AS exam_type_name, sub.name AS subject_name, s.full_name AS student_name
+         FROM exam_marks m JOIN exams e ON e.id = m.exam_id LEFT JOIN exam_types et ON et.id = e.exam_type_id
+         JOIN subjects sub ON sub.id = m.subject_id JOIN students s ON s.id = m.student_id
+         ORDER BY e.start_date DESC, s.full_name, sub.name`
+      )
+    }
+    const enriched = rows.map((r) => {
+      const mo = Number(r.marks_obtained)
+      const mm = Number(r.max_marks)
+      const mp = Number(r.min_pass_marks || 0)
+      const pct = mm > 0 ? Math.round((mo / mm) * 1000) / 10 : 0
+      return { ...r, percentage: pct, grade: derivePgGrade(pct), passed: mo >= mp }
+    })
+    return res.json({ marks: enriched })
+  }
   let rows
   if (req.user.role === 'Parent') {
     const sid = Number(req.query.student_id) || getParentStudentIds(req.user.id)[0]
@@ -544,16 +757,27 @@ router.get('/marks', (req, res) => {
   return res.json({ marks: enriched })
 })
 
-router.post('/marks', requireRole('Admin', 'Teacher'), (req, res) => {
+router.post('/marks', requireRole('Admin', 'Teacher'), async (req, res) => {
   const { exam_id, student_id, subject_id, marks_obtained, max_marks, min_pass_marks } = req.body || {}
   const sid = Number(student_id)
-  if (!canAccessStudent(req.user, sid)) return res.status(403).json({ error: 'Forbidden: student not assigned.' })
   const mo = Number(marks_obtained)
   const mm = Number(max_marks)
   const mp = Number(min_pass_marks ?? 18)
   if (!Number.isFinite(mo) || !Number.isFinite(mm) || mm <= 0 || mo < 0 || mo > mm) {
     return res.status(400).json({ error: 'Invalid marks.' })
   }
+  if (isPgConfigured()) {
+    if (!(await canAccessStudentPg(req.user, sid))) return res.status(403).json({ error: 'Forbidden: student not assigned.' })
+    await pgQuery(
+      `INSERT INTO exam_marks (exam_id, student_id, subject_id, marks_obtained, max_marks, min_pass_marks, recorded_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7)
+       ON CONFLICT (exam_id, student_id, subject_id) DO UPDATE SET marks_obtained = EXCLUDED.marks_obtained, max_marks = EXCLUDED.max_marks, recorded_by = EXCLUDED.recorded_by`,
+      [Number(exam_id), sid, Number(subject_id), mo, mm, mp, Number(req.user.id)]
+    )
+    logAudit(req.user.id, 'MARKS_RECORD', 'exam_marks', sid, `exam=${exam_id} marks=${mo}/${mm}`)
+    return res.status(201).json({ ok: true })
+  }
+  if (!canAccessStudent(req.user, sid)) return res.status(403).json({ error: 'Forbidden: student not assigned.' })
   db.prepare(`
     INSERT INTO exam_marks (exam_id, student_id, subject_id, marks_obtained, max_marks, min_pass_marks, recorded_by)
     VALUES (?, ?, ?, ?, ?, ?, ?)
