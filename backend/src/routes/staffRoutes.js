@@ -3,7 +3,7 @@ import { Router } from 'express'
 import { db } from '../db.js'
 import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { hashPassword, logAudit, requireAuth, requireRole } from '../auth.js'
-import { hasModuleAction, isRootAdminUser } from '../rootAdmin.js'
+import { hasModuleAction, hasModuleActionPg, isRootAdminUser } from '../rootAdmin.js'
 
 export function initStaffModule() {
   if (isPgConfigured()) return
@@ -223,7 +223,7 @@ async function computeShiftMetricsPg(checkIn, checkOut, breakMinutes) {
 const router = Router()
 router.use(requireAuth)
 router.use(requireRole('Admin'))
-router.use((req, res, next) => {
+router.use(async (req, res, next) => {
   if (req.user?.is_root_admin === true || (!isPgConfigured() && isRootAdminUser(req.user.id))) return next()
   const pathLower = String(req.path || '').toLowerCase()
   const method = String(req.method || 'GET').toUpperCase()
@@ -234,7 +234,10 @@ router.use((req, res, next) => {
     method === 'DELETE' ? 'delete' :
     method === 'PATCH' ? (pathLower.includes('/pay') || pathLower.includes('/leaves') || pathLower.includes('/corrections') ? 'approve' : 'edit') :
     'add'
-  if (!hasModuleAction(req.user.id, moduleKey, action)) {
+  const allowed = isPgConfigured()
+    ? await hasModuleActionPg(req.user.id, moduleKey, action, false)
+    : hasModuleAction(req.user.id, moduleKey, action)
+  if (!allowed) {
     return res.status(403).json({ error: `Permission denied: requires ${moduleKey}.${action}` })
   }
   return next()

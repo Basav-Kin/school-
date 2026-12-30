@@ -56,6 +56,11 @@ export function verifyPassword(password, storedHash) {
 }
 
 function getSessionTtlSeconds() {
+  if (isPgConfigured()) {
+    const hrs = Number(process.env.SESSION_TIMEOUT_HOURS)
+    if (Number.isFinite(hrs) && hrs >= 1 && hrs <= 72) return Math.round(hrs * 3600)
+    return TOKEN_TTL_SECONDS
+  }
   try {
     const row = db.prepare("SELECT value FROM system_settings WHERE key = 'session_timeout_hours'").get()
     const hrs = Number(row?.value)
@@ -265,9 +270,12 @@ export function hasModulePermission(user, moduleName, action = 'view') {
 }
 
 export function requireModulePermission(moduleName, action = 'view') {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     if (!req.user) return res.status(401).json({ error: 'Authentication required' })
-    if (hasModulePermission(req.user, moduleName, action)) return next()
+    const allowed = isPgConfigured()
+      ? await hasModulePermissionPg(req.user, moduleName, action)
+      : hasModulePermission(req.user, moduleName, action)
+    if (allowed) return next()
     logAudit(req.user.id, 'RBAC_DENIED', moduleName, null, `action=${action} role=${req.user.role}`)
     return res.status(403).json({ error: `Forbidden: missing ${moduleName} (${action}) permission.` })
   }

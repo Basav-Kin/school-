@@ -14,15 +14,19 @@ import {
   requireParentMode,
   requireRole,
 } from '../auth.js'
-import { hasModuleAction, isRootAdminUser } from '../rootAdmin.js'
+import { hasModuleAction, hasModuleActionPg, isRootAdminUser } from '../rootAdmin.js'
 
 const router = Router()
 router.use(requireAuth)
 
 function requireAdminModule(moduleKey, action) {
-  return (req, res, next) => {
+  return async (req, res, next) => {
     if (req.user?.role !== 'Admin') return res.status(403).json({ error: 'Admin access required.' })
-    if (req.user?.is_root_admin === true || (!isPgConfigured() && isRootAdminUser(req.user.id)) || hasModuleAction(req.user.id, moduleKey, action)) return next()
+    if (req.user?.is_root_admin === true) return next()
+    const allowed = isPgConfigured()
+      ? await hasModuleActionPg(req.user.id, moduleKey, action, false)
+      : (isRootAdminUser(req.user.id) || hasModuleAction(req.user.id, moduleKey, action))
+    if (allowed) return next()
     return res.status(403).json({ error: `Permission denied: requires ${moduleKey}.${action}` })
   }
 }
