@@ -1,6 +1,15 @@
 import { Router } from 'express'
 import { db } from '../db.js'
-import { canAccessStudent, getParentStudentIds, logAudit, requireAuth, requireRole } from '../auth.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
+import {
+  canAccessStudent,
+  canAccessStudentPg,
+  getParentStudentIds,
+  getParentStudentIdsPg,
+  logAudit,
+  requireAuth,
+  requireRole,
+} from '../auth.js'
 
 export function initQuizMgmt() {
   db.exec(`
@@ -83,8 +92,42 @@ router.use(requireAuth)
 
 // ========== STUDENT / PARENT ENDPOINTS (strictly scoped to assigned quizzes only) ==========
 
-router.get('/student/my-quizzes', (req, res) => {
+router.get('/student/my-quizzes', async (req, res) => {
   const childId = req.query.student_id ? Number(req.query.student_id) : null
+  if (isPgConfigured()) {
+    const allowedIds = req.user.role === 'Parent' ? await getParentStudentIdsPg(req.user.id) : []
+    const targetId = childId && (await canAccessStudentPg(req.user, childId)) ? childId : allowedIds[0]
+    if (!targetId) return res.json({ quizzes: [] })
+    const enrollment = await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [targetId])
+    const divId = enrollment?.division_id || -1
+    const baseRows = await pgAll(
+      `SELECT DISTINCT q.id, q.title, q.description, q.total_marks, q.timer_enabled, q.duration_minutes,
+              q.allow_retakes, q.due_at, q.status,
+              sub.name AS subject_name,
+              st.label || '-' || d.name AS class_label,
+              (SELECT COUNT(*)::int FROM teacher_quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count
+       FROM teacher_quizzes q
+       JOIN teacher_quiz_assignments qa ON qa.quiz_id = q.id
+       LEFT JOIN subjects sub ON sub.id = q.subject_id
+       LEFT JOIN divisions d ON d.id = q.division_id
+       LEFT JOIN standards st ON st.id = d.standard_id
+       WHERE q.status IN ('Published', 'Scheduled')
+         AND ((qa.assignment_mode = 'students' AND qa.student_id = $1) OR (qa.assignment_mode = 'class' AND qa.division_id = $2))
+       ORDER BY q.id DESC`,
+      [targetId, divId]
+    ).catch(() => [])
+    const rows = []
+    for (const q of baseRows) {
+      const submission = await pgGet(
+        `SELECT id, submitted_at, auto_marks, manual_marks, total_marks, percentage, status, teacher_comment
+         FROM teacher_quiz_submissions
+         WHERE quiz_id = $1 AND student_id = $2 ORDER BY id DESC LIMIT 1`,
+        [Number(q.id), targetId]
+      ).catch(() => null)
+      rows.push({ ...q, submission })
+    }
+    return res.json({ student_id: targetId, quizzes: rows })
+  }
   const allowedIds = req.user.role === 'Parent' ? getParentStudentIds(req.user.id) : []
   const targetId = childId && canAccessStudent(req.user, childId) ? childId : allowedIds[0]
   if (!targetId) return res.json({ quizzes: [] })
@@ -92,7 +135,6 @@ router.get('/student/my-quizzes', (req, res) => {
   const enrollment = db.prepare("SELECT division_id FROM student_enrollments WHERE student_id = ? AND status = 'Active' LIMIT 1").get(targetId)
   const divId = enrollment?.division_id || -1
 
-  // Only show quizzes assigned to this student's class OR specifically to this student!
   const rows = db.prepare(`
     SELECT DISTINCT q.id, q.title, q.description, q.total_marks, q.timer_enabled, q.duration_minutes,
            q.allow_retakes, q.start_at, q.due_at, q.status,
@@ -124,10 +166,42 @@ router.get('/student/my-quizzes', (req, res) => {
   return res.json({ student_id: targetId, quizzes: rows })
 })
 
-router.get('/student/quizzes/:id', (req, res) => {
+router.get('/student/quizzes/:id', async (req, res) => {
   const quizId = Number(req.params.id)
   const studentId = Number(req.query.student_id)
-  if (!Number.isInteger(quizId) || !Number.isInteger(studentId) || !canAccessStudent(req.user, studentId)) {
+  if (!Number.isInteger(quizId) || !Number.isInteger(studentId)) {
+    return res.status(403).json({ error: 'Forbidden: invalid student access.' })
+  }
+  if (isPgConfigured()) {
+    if (!(await canAccessStudentPg(req.user, studentId))) {
+      return res.status(403).json({ error: 'Forbidden: invalid student access.' })
+    }
+    const enrollment = await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [studentId])
+    const assigned = await pgGet(
+      `SELECT 1 FROM teacher_quiz_assignments
+       WHERE quiz_id = $1 AND ((assignment_mode = 'students' AND student_id = $2) OR (assignment_mode = 'class' AND division_id = $3)) LIMIT 1`,
+      [quizId, studentId, enrollment?.division_id || -1]
+    )
+    if (!assigned) return res.status(403).json({ error: 'Forbidden: this quiz is not assigned to this student.' })
+    const quiz = await pgGet(
+      `SELECT q.id, q.title, q.description, q.total_marks, q.timer_enabled, q.duration_minutes,
+              q.allow_retakes, q.due_at, sub.name AS subject_name
+       FROM teacher_quizzes q LEFT JOIN subjects sub ON sub.id = q.subject_id WHERE q.id = $1`,
+      [quizId]
+    )
+    if (!quiz) return res.status(404).json({ error: 'Quiz not found.' })
+    const qRows = await pgAll(
+      `SELECT id, question_type, question_text, options_json, marks, sort_order
+       FROM teacher_quiz_questions WHERE quiz_id = $1 ORDER BY sort_order, id`,
+      [quizId]
+    )
+    const questions = qRows.map((q) => ({
+      ...q,
+      options: Array.isArray(q.options_json) ? q.options_json : (() => { try { return JSON.parse(q.options_json || '[]') } catch { return [] } })(),
+    }))
+    return res.json({ quiz, questions })
+  }
+  if (!canAccessStudent(req.user, studentId)) {
     return res.status(403).json({ error: 'Forbidden: invalid student access.' })
   }
   const enrollment = db.prepare("SELECT division_id FROM student_enrollments WHERE student_id = ? AND status = 'Active' LIMIT 1").get(studentId)
@@ -150,7 +224,6 @@ router.get('/student/quizzes/:id', (req, res) => {
   `).get(quizId)
   if (!quiz) return res.status(404).json({ error: 'Quiz not found.' })
 
-  // Never expose correct_answer to students before submission!
   const questions = db.prepare(`
     SELECT id, question_type, question_text, options_json, marks, sort_order
     FROM teacher_quiz_questions
@@ -164,16 +237,72 @@ router.get('/student/quizzes/:id', (req, res) => {
   return res.json({ quiz, questions })
 })
 
-router.post('/student/quizzes/:id/submit', (req, res) => {
+router.post('/student/quizzes/:id/submit', async (req, res) => {
   const quizId = Number(req.params.id)
   const studentId = Number(req.body?.student_id)
-  if (!Number.isInteger(quizId) || !Number.isInteger(studentId) || !canAccessStudent(req.user, studentId)) {
+  if (!Number.isInteger(quizId) || !Number.isInteger(studentId)) {
     return res.status(403).json({ error: 'Forbidden.' })
   }
+  const answers = req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {}
+
+  if (isPgConfigured()) {
+    if (!(await canAccessStudentPg(req.user, studentId))) return res.status(403).json({ error: 'Forbidden.' })
+    const enrollment = await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [studentId])
+    const assigned = await pgGet(
+      `SELECT 1 FROM teacher_quiz_assignments
+       WHERE quiz_id = $1 AND ((assignment_mode = 'students' AND student_id = $2) OR (assignment_mode = 'class' AND division_id = $3)) LIMIT 1`,
+      [quizId, studentId, enrollment?.division_id || -1]
+    )
+    if (!assigned) return res.status(403).json({ error: 'Forbidden: this quiz is not assigned to this student.' })
+    const quiz = await pgGet('SELECT * FROM teacher_quizzes WHERE id = $1', [quizId])
+    if (!quiz) return res.status(404).json({ error: 'Quiz not found.' })
+    if (!(quiz.allow_retakes === true || quiz.allow_retakes === 1)) {
+      const prev = await pgGet('SELECT id FROM teacher_quiz_submissions WHERE quiz_id = $1 AND student_id = $2 LIMIT 1', [quizId, studentId])
+      if (prev) return res.status(409).json({ error: 'This quiz has already been submitted and retakes are not allowed.' })
+    }
+    const questions = await pgAll('SELECT * FROM teacher_quiz_questions WHERE quiz_id = $1 ORDER BY sort_order, id', [quizId])
+    let autoMarks = 0, correctCount = 0, incorrectCount = 0, unansweredCount = 0, hasDescriptive = false, totalPossible = 0
+    for (const q of questions) {
+      totalPossible += Number(q.marks || 0)
+      const given = String(answers[q.id] ?? '').trim()
+      if (!given) { unansweredCount += 1; continue }
+      if (q.question_type === 'MCQ' || q.question_type === 'True/False' || q.question_type === 'Fill in the Blank') {
+        if (given.toLowerCase() === String(q.correct_answer || '').trim().toLowerCase()) { autoMarks += Number(q.marks || 0); correctCount += 1 }
+        else incorrectCount += 1
+      } else hasDescriptive = true
+    }
+    const finalTotal = totalPossible > 0 ? totalPossible : Number(quiz.total_marks || 0)
+    const pct = finalTotal > 0 ? Math.round((autoMarks / finalTotal) * 100) : 0
+    const status = hasDescriptive ? 'Submitted' : 'Evaluated'
+    const row = await pgGet(
+      `INSERT INTO teacher_quiz_submissions (quiz_id, student_id, answers_json, auto_marks, manual_marks, total_marks, percentage, status)
+       VALUES ($1, $2, $3::jsonb, $4, 0, $5, $6, $7) RETURNING id`,
+      [quizId, studentId, JSON.stringify(answers), autoMarks, finalTotal, pct, status]
+    )
+    logAudit(req.user.id, 'QUIZ_SUBMIT', 'teacher_quiz_submissions', row?.id, `quiz=${quizId} student=${studentId} score=${autoMarks}/${finalTotal}`)
+    return res.status(201).json({
+      ok: true, submission_id: Number(row?.id), auto_marks: autoMarks, total_marks: finalTotal,
+      percentage: pct, correct_count: correctCount, incorrect_count: incorrectCount, unanswered_count: unansweredCount, status,
+    })
+  }
+
+  if (!canAccessStudent(req.user, studentId)) return res.status(403).json({ error: 'Forbidden.' })
+  const enrollment = db.prepare("SELECT division_id FROM student_enrollments WHERE student_id = ? AND status = 'Active' LIMIT 1").get(studentId)
+  const assigned = db.prepare(`
+    SELECT 1 FROM teacher_quiz_assignments
+    WHERE quiz_id = ? AND (
+      (assignment_mode = 'students' AND student_id = ?)
+      OR (assignment_mode = 'class' AND division_id = ?)
+    ) LIMIT 1
+  `).get(quizId, studentId, enrollment?.division_id || -1)
+  if (!assigned) return res.status(403).json({ error: 'Forbidden: this quiz is not assigned to this student.' })
   const quiz = db.prepare('SELECT * FROM teacher_quizzes WHERE id = ?').get(quizId)
   if (!quiz) return res.status(404).json({ error: 'Quiz not found.' })
+  if (!quiz.allow_retakes) {
+    const prev = db.prepare('SELECT id FROM teacher_quiz_submissions WHERE quiz_id = ? AND student_id = ? LIMIT 1').get(quizId, studentId)
+    if (prev) return res.status(409).json({ error: 'This quiz has already been submitted and retakes are not allowed.' })
+  }
 
-  const answers = req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {}
   const timeTaken = Math.max(0, Number(req.body?.time_taken_seconds || 0))
   const questions = db.prepare('SELECT * FROM teacher_quiz_questions WHERE quiz_id = ? ORDER BY sort_order, id').all(quizId)
 
@@ -237,8 +366,21 @@ router.post('/student/quizzes/:id/submit', (req, res) => {
 // ========== TEACHER ENDPOINTS (strictly scoped to teacher's own quizzes!) ==========
 router.use(requireRole('Teacher'))
 
-router.get('/dashboard', (req, res) => {
-  const tid = req.user.id
+router.get('/dashboard', async (req, res) => {
+  const tid = Number(req.user.id)
+  if (isPgConfigured()) {
+    const kpis = await pgGet(
+      `SELECT
+        (SELECT COUNT(*)::int FROM teacher_quizzes WHERE teacher_user_id = $1) AS total_quizzes,
+        (SELECT COUNT(*)::int FROM teacher_quizzes WHERE teacher_user_id = $1 AND status = 'Published') AS active_quizzes,
+        (SELECT COUNT(*)::int FROM teacher_quizzes WHERE teacher_user_id = $1 AND status = 'Scheduled') AS scheduled_quizzes,
+        (SELECT COUNT(*)::int FROM teacher_quizzes WHERE teacher_user_id = $1 AND status = 'Draft') AS drafts,
+        (SELECT COUNT(*)::int FROM teacher_quiz_submissions s JOIN teacher_quizzes q ON q.id = s.quiz_id WHERE q.teacher_user_id = $1) AS total_attempts,
+        (SELECT COUNT(*)::int FROM teacher_quiz_submissions s JOIN teacher_quizzes q ON q.id = s.quiz_id WHERE q.teacher_user_id = $1 AND s.status = 'Submitted') AS pending_evals`,
+      [tid]
+    ).catch(() => ({ total_quizzes: 0, active_quizzes: 0, scheduled_quizzes: 0, drafts: 0, total_attempts: 0, pending_evals: 0 }))
+    return res.json({ kpis })
+  }
   const total_quizzes = db.prepare('SELECT COUNT(*) AS c FROM teacher_quizzes WHERE teacher_user_id = ?').get(tid).c
   const active_quizzes = db.prepare("SELECT COUNT(*) AS c FROM teacher_quizzes WHERE teacher_user_id = ? AND status = 'Published'").get(tid).c
   const scheduled_quizzes = db.prepare("SELECT COUNT(*) AS c FROM teacher_quizzes WHERE teacher_user_id = ? AND status = 'Scheduled'").get(tid).c
@@ -257,18 +399,30 @@ router.get('/dashboard', (req, res) => {
   })
 })
 
-router.get('/quizzes', (req, res) => {
-  const rows = db.prepare(`
-    SELECT q.*, st.label || '-' || d.name AS class_label, sub.name AS subject_name,
-           (SELECT COUNT(*) FROM teacher_quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count,
-           (SELECT COUNT(*) FROM teacher_quiz_submissions s WHERE s.quiz_id = q.id) AS attempt_count
-    FROM teacher_quizzes q
-    LEFT JOIN divisions d ON d.id = q.division_id
-    LEFT JOIN standards st ON st.id = d.standard_id
-    LEFT JOIN subjects sub ON sub.id = q.subject_id
-    WHERE q.teacher_user_id = ?
-    ORDER BY q.id DESC
-  `).all(req.user.id)
+router.get('/quizzes', async (req, res) => {
+  const rows = isPgConfigured()
+    ? await pgAll(
+        `SELECT q.*, st.label || '-' || d.name AS class_label, sub.name AS subject_name,
+                (SELECT COUNT(*)::int FROM teacher_quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count,
+                (SELECT COUNT(*)::int FROM teacher_quiz_submissions s WHERE s.quiz_id = q.id) AS attempt_count
+         FROM teacher_quizzes q
+         LEFT JOIN divisions d ON d.id = q.division_id
+         LEFT JOIN standards st ON st.id = d.standard_id
+         LEFT JOIN subjects sub ON sub.id = q.subject_id
+         WHERE q.teacher_user_id = $1 ORDER BY q.id DESC`,
+        [Number(req.user.id)]
+      ).catch(() => [])
+    : db.prepare(`
+        SELECT q.*, st.label || '-' || d.name AS class_label, sub.name AS subject_name,
+               (SELECT COUNT(*) FROM teacher_quiz_questions qq WHERE qq.quiz_id = q.id) AS question_count,
+               (SELECT COUNT(*) FROM teacher_quiz_submissions s WHERE s.quiz_id = q.id) AS attempt_count
+        FROM teacher_quizzes q
+        LEFT JOIN divisions d ON d.id = q.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        LEFT JOIN subjects sub ON sub.id = q.subject_id
+        WHERE q.teacher_user_id = ?
+        ORDER BY q.id DESC
+      `).all(req.user.id)
   return res.json({ quizzes: rows })
 })
 
