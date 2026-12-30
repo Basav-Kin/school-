@@ -356,9 +356,30 @@ router.get('/meta', async (_req, res) => {
 })
 
 // Add / Increase Divisions for any Standard (auto-picks next letter C, D, E... if name is blank!)
-router.post('/divisions', requireRole('Admin'), (req, res) => {
+router.post('/divisions', requireRole('Admin'), async (req, res) => {
   const standardId = Number(req.body?.standard_id)
   if (!Number.isInteger(standardId)) return res.status(400).json({ error: 'Valid standard_id is required.' })
+  if (isPgConfigured()) {
+    const std = await pgGet('SELECT id, label FROM standards WHERE id = $1', [standardId])
+    if (!std) return res.status(404).json({ error: 'Standard not found.' })
+    const existing = (await pgAll('SELECT name FROM divisions WHERE standard_id = $1 ORDER BY name', [standardId])).map((d) => String(d.name).toUpperCase())
+    let name = String(req.body?.name || '').trim().toUpperCase().slice(0, 12)
+    if (!name) {
+      for (let code = 65; code <= 90; code++) {
+        const letter = String.fromCharCode(code)
+        if (!existing.includes(letter)) { name = letter; break }
+      }
+      if (!name) name = `D${existing.length + 1}`
+    }
+    if (existing.includes(name)) return res.status(409).json({ error: `Division ${name} already exists for ${std.label}.` })
+    const r = await pgGet('INSERT INTO divisions (standard_id, name) VALUES ($1, $2) RETURNING id', [standardId, name])
+    logAudit(req.user.id, 'DIVISION_CREATE', 'divisions', r?.id, `${std.label}-${name}`)
+    const divisions = await pgAll(`
+      SELECT d.id, d.standard_id, st.label || '-' || d.name AS label, st.std_number, d.name AS division_name
+      FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name
+    `)
+    return res.status(201).json({ ok: true, id: Number(r?.id), name, label: `${std.label}-${name}`, divisions })
+  }
   const std = db.prepare('SELECT id, label FROM standards WHERE id = ?').get(standardId)
   if (!std) return res.status(404).json({ error: 'Standard not found.' })
 
@@ -386,8 +407,22 @@ router.post('/divisions', requireRole('Admin'), (req, res) => {
   return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid), name, label: `${std.label}-${name}`, divisions })
 })
 
-router.delete('/divisions/:id', requireRole('Admin'), (req, res) => {
+router.delete('/divisions/:id', requireRole('Admin'), async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    const enrolled = Number((await pgGet('SELECT COUNT(*) AS c FROM student_enrollments WHERE division_id = $1', [id]))?.c || 0)
+    const slotted = Number((await pgGet('SELECT COUNT(*) AS c FROM timetables WHERE division_id = $1', [id]))?.c || 0)
+    if (enrolled > 0 || slotted > 0) {
+      return res.status(409).json({ error: `Cannot delete division: ${enrolled} student(s) and ${slotted} timetable slot(s) linked.` })
+    }
+    await pgRun('DELETE FROM divisions WHERE id = $1', [id])
+    logAudit(req.user.id, 'DIVISION_DELETE', 'divisions', id, '')
+    const divisions = await pgAll(`
+      SELECT d.id, d.standard_id, st.label || '-' || d.name AS label, st.std_number, d.name AS division_name
+      FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name
+    `)
+    return res.json({ ok: true, divisions })
+  }
   const enrolled = db.prepare('SELECT COUNT(*) AS c FROM student_enrollments WHERE division_id = ?').get(id).c
   const slotted = db.prepare('SELECT COUNT(*) AS c FROM timetables WHERE division_id = ?').get(id).c
   if (enrolled > 0 || slotted > 0) {
@@ -417,7 +452,24 @@ router.get('/semesters', async (req, res) => {
 })
 
 // Create a new Academic Year (Root Admin only)
-router.post('/academic-years', requireRole('Admin'), (req, res) => {
+router.post('/academic-years', requireRole('Admin'), async (req, res) => {
+  if (isPgConfigured()) {
+    if (!req.user?.is_root_admin) {
+      return res.status(403).json({ error: 'Only the Root Admin can create academic years.' })
+    }
+    const name = String(req.body?.name || '').trim().slice(0, 30)
+    const startDate = String(req.body?.start_date || '').trim()
+    const endDate = String(req.body?.end_date || '').trim()
+    if (!name || !/^\d{4}-\d{2}-\d{2}$/.test(startDate) || !/^\d{4}-\d{2}-\d{2}$/.test(endDate) || endDate <= startDate) {
+      return res.status(400).json({ error: 'Valid name, start_date, and end_date (after start) required.' })
+    }
+    const dup = await pgGet('SELECT id FROM academic_years WHERE LOWER(name) = LOWER($1)', [name])
+    if (dup) return res.status(409).json({ error: 'An academic year with this name already exists.' })
+    const r = await pgGet('INSERT INTO academic_years (name, start_date, end_date, is_active) VALUES ($1, $2, $3, 0) RETURNING id', [name, startDate, endDate])
+    logAudit(req.user.id, 'ACADEMIC_YEAR_CREATE', 'academic_years', r?.id, `${name} (${startDate} to ${endDate})`)
+    const academicYears = await pgAll('SELECT * FROM academic_years ORDER BY start_date DESC')
+    return res.status(201).json({ ok: true, id: Number(r?.id), academic_years: academicYears })
+  }
   const isRoot = db.prepare('SELECT is_root_admin FROM users WHERE id = ?').get(req.user.id)?.is_root_admin === 1
   if (!isRoot) {
     return res.status(403).json({ error: 'Only the Root Admin can create academic years.' })
@@ -442,7 +494,34 @@ router.post('/academic-years', requireRole('Admin'), (req, res) => {
 })
 
 // Divide an Academic Year into N Semesters / Terms automatically (Root Admin only)
-router.post('/academic-years/:id/divide-semesters', requireRole('Admin'), (req, res) => {
+router.post('/academic-years/:id/divide-semesters', requireRole('Admin'), async (req, res) => {
+  if (isPgConfigured()) {
+    if (!req.user?.is_root_admin) {
+      return res.status(403).json({ error: 'Only the Root Admin can divide an academic year into semesters.' })
+    }
+    const ayId = Number(req.params.id)
+    const ay = await pgGet('SELECT * FROM academic_years WHERE id = $1', [ayId])
+    if (!ay) return res.status(404).json({ error: 'Academic year not found.' })
+    const count = Math.min(6, Math.max(2, Number(req.body?.count || 2)))
+    const labelPrefix = String(req.body?.label_prefix || 'Semester').trim().slice(0, 20) || 'Semester'
+    const startMs = new Date(`${String(ay.start_date).slice(0, 10)}T00:00:00Z`).getTime()
+    const endMs = new Date(`${String(ay.end_date).slice(0, 10)}T00:00:00Z`).getTime()
+    const totalDays = Math.max(count, Math.floor((endMs - startMs) / 86400000) + 1)
+    const chunkDays = Math.floor(totalDays / count)
+    await pgRun('DELETE FROM semesters WHERE academic_year_id = $1', [ayId])
+    const created = []
+    for (let i = 0; i < count; i++) {
+      const sDate = new Date(startMs + i * chunkDays * 86400000)
+      const eDate = i === count - 1 ? new Date(endMs) : new Date(startMs + ((i + 1) * chunkDays - 1) * 86400000)
+      const sStr = sDate.toISOString().slice(0, 10)
+      const eStr = eDate.toISOString().slice(0, 10)
+      const semName = `${labelPrefix} ${i + 1}`
+      const r = await pgGet('INSERT INTO semesters (academic_year_id, name, start_date, end_date, is_active) VALUES ($1, $2, $3, $4, 1) RETURNING id', [ayId, semName, sStr, eStr])
+      created.push({ id: Number(r?.id), name: semName, start_date: sStr, end_date: eStr })
+    }
+    logAudit(req.user.id, 'ACADEMIC_YEAR_DIVIDED', 'semesters', ayId, `Divided ${ay.name} into ${count} ${labelPrefix}(s)`)
+    return res.status(201).json({ ok: true, academic_year: ay.name, semesters: created })
+  }
   const isRoot = db.prepare('SELECT is_root_admin FROM users WHERE id = ?').get(req.user.id)?.is_root_admin === 1
   if (!isRoot) {
     return res.status(403).json({ error: 'Only the Root Admin can divide an academic year into semesters.' })
@@ -549,12 +628,20 @@ router.get('/calendar/month', (req, res) => {
   return res.json({ year, month, days_in_month: daysInMonth, days: calendarDays })
 })
 
-router.post('/semesters', requireRole('Admin'), (req, res) => {
+router.post('/semesters', requireRole('Admin'), async (req, res) => {
   const ayId = req.body?.academic_year_id ? Number(req.body.academic_year_id) : null
   const name = String(req.body?.name || '').trim().slice(0, 60)
   const startDate = String(req.body?.start_date || '').trim()
   const endDate = String(req.body?.end_date || '').trim()
   if (name.length < 2) return res.status(400).json({ error: 'Semester name is required.' })
+  if (isPgConfigured()) {
+    const exists = await pgGet('SELECT id FROM semesters WHERE COALESCE(academic_year_id, 0) = COALESCE($1, 0) AND LOWER(name) = LOWER($2)', [ayId, name])
+    if (!exists) {
+      await pgRun('INSERT INTO semesters (academic_year_id, name, start_date, end_date, is_active) VALUES ($1, $2, $3, $4, 1)', [ayId, name, startDate, endDate])
+    }
+    logAudit(req.user.id, 'SEMESTER_CREATE', 'semesters', null, name)
+    return res.status(201).json({ semesters: await pgAll('SELECT * FROM semesters ORDER BY id') })
+  }
   db.prepare('INSERT OR IGNORE INTO semesters (academic_year_id, name, start_date, end_date, is_active) VALUES (?, ?, ?, ?, 1)')
     .run(ayId, name, startDate, endDate)
   logAudit(req.user.id, 'SEMESTER_CREATE', 'semesters', null, name)
@@ -574,13 +661,21 @@ router.get('/calendar/events', async (req, res) => {
   return res.json({ events: rows })
 })
 
-router.post('/calendar/events', requireRole('Admin'), (req, res) => {
+router.post('/calendar/events', requireRole('Admin'), async (req, res) => {
   const title = String(req.body?.title || '').trim().slice(0, 100)
   const eventType = String(req.body?.event_type || 'Holiday').trim().slice(0, 30)
   const eventDate = String(req.body?.event_date || '').trim()
   const description = String(req.body?.description || '').trim().slice(0, 300)
   if (title.length < 2 || !/^\d{4}-\d{2}-\d{2}$/.test(eventDate)) {
     return res.status(400).json({ error: 'Valid title and date (YYYY-MM-DD) are required.' })
+  }
+  if (isPgConfigured()) {
+    const r = await pgGet(
+      'INSERT INTO school_events (title, event_type, event_date, description) VALUES ($1, $2, $3, $4) RETURNING id',
+      [title, eventType, eventDate, description]
+    )
+    logAudit(req.user.id, 'CALENDAR_EVENT_ADD', 'school_events', r?.id, `${eventType}: ${title} (${eventDate})`)
+    return res.status(201).json({ ok: true, id: r?.id, events: await pgAll('SELECT * FROM school_events ORDER BY event_date ASC') })
   }
   const r = db.prepare(`
     INSERT INTO school_events (title, event_type, event_date, description)
@@ -590,8 +685,13 @@ router.post('/calendar/events', requireRole('Admin'), (req, res) => {
   return res.status(201).json({ ok: true, id: r.lastInsertRowid, events: db.prepare('SELECT * FROM school_events ORDER BY event_date ASC').all() })
 })
 
-router.delete('/calendar/events/:id', requireRole('Admin'), (req, res) => {
+router.delete('/calendar/events/:id', requireRole('Admin'), async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    await pgRun('DELETE FROM school_events WHERE id = $1', [id])
+    logAudit(req.user.id, 'CALENDAR_EVENT_DELETE', 'school_events', id, '')
+    return res.json({ ok: true, events: await pgAll('SELECT * FROM school_events ORDER BY event_date ASC') })
+  }
   db.prepare('DELETE FROM school_events WHERE id = ?').run(id)
   logAudit(req.user.id, 'CALENDAR_EVENT_DELETE', 'school_events', id, '')
   return res.json({ ok: true, events: db.prepare('SELECT * FROM school_events ORDER BY event_date ASC').all() })
@@ -999,7 +1099,7 @@ router.get('/periods', async (req, res) => {
   return res.json({ periods: rows })
 })
 
-router.post('/periods', requireRole('Admin'), (req, res) => {
+router.post('/periods', requireRole('Admin'), async (req, res) => {
   const periodNo = Number(req.body?.period_no || 1)
   const label = String(req.body?.label || '').trim().slice(0, 60)
   const startTime = String(req.body?.start_time || '')
@@ -1011,6 +1111,22 @@ router.post('/periods', requireRole('Admin'), (req, res) => {
   if (!label || !/^\d{2}:\d{2}$/.test(startTime) || !/^\d{2}:\d{2}$/.test(endTime)) {
     return res.status(400).json({ error: 'Label, start time, and end time are required.' })
   }
+  if (isPgConfigured()) {
+    const exists = await pgGet('SELECT id FROM timetable_periods WHERE period_no = $1 AND label = $2', [periodNo, label])
+    if (exists) {
+      await pgRun(
+        'UPDATE timetable_periods SET start_time = $1, end_time = $2, is_break = $3, slot_type = $4, schedule_profile = $5 WHERE id = $6',
+        [startTime, endTime, isBreak, slotType, scheduleProfile, exists.id]
+      )
+    } else {
+      await pgRun(
+        'INSERT INTO timetable_periods (period_no, label, start_time, end_time, is_break, slot_type, schedule_profile) VALUES ($1, $2, $3, $4, $5, $6, $7)',
+        [periodNo, label, startTime, endTime, isBreak, slotType, scheduleProfile]
+      )
+    }
+    logAudit(req.user.id, 'TIMETABLE_PERIOD_SAVE', 'timetable_periods', null, `${scheduleProfile} | ${label} (${slotType}) ${startTime}-${endTime}`)
+    return res.status(201).json({ periods: await pgAll('SELECT * FROM timetable_periods ORDER BY schedule_profile, period_no, start_time') })
+  }
   db.prepare(`
     INSERT OR REPLACE INTO timetable_periods (period_no, label, start_time, end_time, is_break, slot_type, schedule_profile)
     VALUES (?, ?, ?, ?, ?, ?, ?)
@@ -1019,7 +1135,11 @@ router.post('/periods', requireRole('Admin'), (req, res) => {
   return res.status(201).json({ periods: db.prepare('SELECT * FROM timetable_periods ORDER BY schedule_profile, period_no, start_time').all() })
 })
 
-router.delete('/periods/:id', requireRole('Admin'), (req, res) => {
+router.delete('/periods/:id', requireRole('Admin'), async (req, res) => {
+  if (isPgConfigured()) {
+    await pgRun('DELETE FROM timetable_periods WHERE id = $1', [Number(req.params.id)])
+    return res.json({ periods: await pgAll('SELECT * FROM timetable_periods ORDER BY period_no, start_time') })
+  }
   db.prepare('DELETE FROM timetable_periods WHERE id = ?').run(Number(req.params.id))
   return res.json({ periods: db.prepare('SELECT * FROM timetable_periods ORDER BY period_no, start_time').all() })
 })
