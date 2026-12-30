@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { canAccessStudent, getParentStudentIds, logAudit, requireAuth, requireRole } from '../auth.js'
 
 export function initExamMgmt() {
@@ -552,32 +553,60 @@ router.get('/hall-tickets/:examId', (req, res) => {
 })
 
 // Tie-aware Rank List & Sync to School Toppers
-router.get('/rank-list', requireRole('Admin', 'Teacher'), (req, res) => {
+router.get('/rank-list', requireRole('Admin', 'Teacher'), async (req, res) => {
   const examId = req.query.exam_id ? Number(req.query.exam_id) : null
   const divisionId = req.query.division_id ? Number(req.query.division_id) : null
-  const conds = []
-  const params = []
-  if (examId) { conds.push('m.exam_id = ?'); params.push(examId) }
-  if (divisionId) { conds.push('se.division_id = ?'); params.push(divisionId) }
-  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
 
-  const rows = db
-    .prepare(`
-      SELECT m.student_id, s.full_name AS student_name, s.reg_no,
-             se.division_id, COALESCE(st.label || '-' || d.name, '—') AS class_label,
-             SUM(m.marks_obtained) AS total_marks,
-             SUM(m.max_marks) AS max_marks,
-             ROUND(SUM(CAST(m.marks_obtained AS REAL)) / NULLIF(SUM(m.max_marks), 0) * 100, 2) AS percentage
-      FROM exam_marks m
-      JOIN students s ON s.id = m.student_id
-      LEFT JOIN student_enrollments se ON se.student_id = m.student_id AND se.status = 'Active'
-      LEFT JOIN divisions d ON d.id = se.division_id
-      LEFT JOIN standards st ON st.id = d.standard_id
-      ${where}
-      GROUP BY m.student_id
-      ORDER BY percentage DESC, total_marks DESC, s.full_name ASC
-    `)
-    .all(...params)
+  let rows
+  let gradeFn = (pct) => deriveGrade(pct || 0)
+  if (isPgConfigured()) {
+    const scales = await pgAll('SELECT grade_label, min_pct, max_pct FROM grade_scales ORDER BY min_pct DESC').catch(() => [])
+    gradeFn = (pct) => scales.find((s) => pct >= Number(s.min_pct) && pct <= Number(s.max_pct))?.grade_label || 'N/A'
+    const conds = []
+    const params = []
+    if (examId) { params.push(examId); conds.push(`m.exam_id = $${params.length}`) }
+    if (divisionId) { params.push(divisionId); conds.push(`se.division_id = $${params.length}`) }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+    rows = await pgAll(
+      `SELECT m.student_id, s.full_name AS student_name, s.reg_no,
+              se.division_id, COALESCE(st.label || '-' || d.name, '—') AS class_label,
+              SUM(m.marks_obtained)::float8 AS total_marks,
+              SUM(m.max_marks)::float8 AS max_marks,
+              ROUND((SUM(m.marks_obtained)::numeric / NULLIF(SUM(m.max_marks), 0)) * 100, 2)::float8 AS percentage
+       FROM exam_marks m
+       JOIN students s ON s.id = m.student_id
+       LEFT JOIN student_enrollments se ON se.student_id = m.student_id AND se.status = 'Active'
+       LEFT JOIN divisions d ON d.id = se.division_id
+       LEFT JOIN standards st ON st.id = d.standard_id
+       ${where}
+       GROUP BY m.student_id, s.full_name, s.reg_no, se.division_id, st.label, d.name
+       ORDER BY percentage DESC, total_marks DESC, s.full_name ASC`,
+      params
+    )
+  } else {
+    const conds = []
+    const params = []
+    if (examId) { conds.push('m.exam_id = ?'); params.push(examId) }
+    if (divisionId) { conds.push('se.division_id = ?'); params.push(divisionId) }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+    rows = db
+      .prepare(`
+        SELECT m.student_id, s.full_name AS student_name, s.reg_no,
+               se.division_id, COALESCE(st.label || '-' || d.name, '—') AS class_label,
+               SUM(m.marks_obtained) AS total_marks,
+               SUM(m.max_marks) AS max_marks,
+               ROUND(SUM(CAST(m.marks_obtained AS REAL)) / NULLIF(SUM(m.max_marks), 0) * 100, 2) AS percentage
+        FROM exam_marks m
+        JOIN students s ON s.id = m.student_id
+        LEFT JOIN student_enrollments se ON se.student_id = m.student_id AND se.status = 'Active'
+        LEFT JOIN divisions d ON d.id = se.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        ${where}
+        GROUP BY m.student_id
+        ORDER BY percentage DESC, total_marks DESC, s.full_name ASC
+      `)
+      .all(...params)
+  }
 
   let currentRank = 0
   let prevPct = null
@@ -589,7 +618,7 @@ router.get('/rank-list', requireRole('Admin', 'Teacher'), (req, res) => {
     return {
       ...r,
       rank_no: currentRank,
-      grade: deriveGrade(r.percentage || 0),
+      grade: gradeFn(r.percentage || 0),
     }
   })
 
@@ -652,13 +681,28 @@ router.post('/sync-toppers', requireRole('Admin'), (req, res) => {
 })
 
 // Grade Scale & Rules (Admin only write)
-router.get('/grade-scales', (_req, res) => {
-  return res.json({ grade_scales: db.prepare('SELECT * FROM grade_scales ORDER BY min_pct DESC').all() })
+router.get('/grade-scales', async (_req, res) => {
+  const scales = isPgConfigured()
+    ? await pgAll('SELECT * FROM grade_scales ORDER BY min_pct DESC')
+    : db.prepare('SELECT * FROM grade_scales ORDER BY min_pct DESC').all()
+  return res.json({ grade_scales: scales })
 })
 
-router.put('/grade-scales', requireRole('Admin'), (req, res) => {
+router.put('/grade-scales', requireRole('Admin'), async (req, res) => {
   const scales = Array.isArray(req.body?.grade_scales) ? req.body.grade_scales : []
   if (!scales.length) return res.status(400).json({ error: 'Provide at least one grade rule.' })
+  if (isPgConfigured()) {
+    await pgQuery('DELETE FROM grade_scales')
+    for (const s of scales) {
+      const label = String(s.grade_label || '').trim()
+      const min = Number(s.min_pct)
+      const max = Number(s.max_pct)
+      if (!label || !Number.isFinite(min) || !Number.isFinite(max)) continue
+      await pgQuery('INSERT INTO grade_scales (min_pct, max_pct, grade_label) VALUES ($1, $2, $3)', [min, max, label])
+    }
+    logAudit(req.user.id, 'GRADE_SCALES_UPDATE', 'grade_scales', null, `count=${scales.length}`)
+    return res.json({ ok: true, grade_scales: await pgAll('SELECT * FROM grade_scales ORDER BY min_pct DESC') })
+  }
   const del = db.prepare('DELETE FROM grade_scales')
   const ins = db.prepare('INSERT INTO grade_scales (min_pct, max_pct, grade_label) VALUES (?, ?, ?)')
   del.run()

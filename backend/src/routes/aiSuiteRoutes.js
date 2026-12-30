@@ -1,6 +1,15 @@
 import { Router } from 'express'
 import { db } from '../db.js'
-import { canAccessStudent, getParentStudentIds, logAudit, requireAuth, requireRole } from '../auth.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
+import {
+  canAccessStudent,
+  canAccessStudentPg,
+  getParentStudentIds,
+  getParentStudentIdsPg,
+  logAudit,
+  requireAuth,
+  requireRole,
+} from '../auth.js'
 import { generateGeminiText, isGeminiConfigured } from '../geminiAi.js'
 
 const router = Router()
@@ -333,7 +342,30 @@ router.post('/question-paper', requireRole('Admin', 'Teacher'), (req, res) => {
 })
 
 // 5. AI Student Performance Analysis (suggestions only — never automatic decisions!)
-router.get('/performance-analysis', (req, res) => {
+router.get('/performance-analysis', async (req, res) => {
+  if (isPgConfigured()) {
+    const ids = await getParentStudentIdsPg(req.user.id)
+    const sid = Number(req.query.student_id) || ids[0] || 1
+    if (!(await canAccessStudentPg(req.user, sid))) return res.status(403).json({ error: 'Forbidden.' })
+    const stu = await pgGet('SELECT full_name FROM students WHERE id = $1', [sid])
+    const marks = await pgAll(
+      `SELECT sub.name AS subject, m.marks_obtained::float8 AS marks_obtained, m.max_marks::float8 AS max_marks,
+              ROUND((m.marks_obtained::numeric / NULLIF(m.max_marks, 0)) * 100, 1)::float8 AS pct
+       FROM exam_marks m JOIN subjects sub ON sub.id = m.subject_id
+       WHERE m.student_id = $1`,
+      [sid]
+    )
+    const strengths = marks.filter((m) => m.pct >= 85).map((m) => `${m.subject} (${m.pct}%)`)
+    const needsSupport = marks.filter((m) => m.pct < 85).map((m) => `${m.subject} (${m.pct}%)`)
+    const recommendations = needsSupport.length
+      ? [`Schedule 15-min revision blocks for ${needsSupport[0]}`, 'Use AI Cartoon Teacher for step-by-step practice questions', 'Review recent homework feedback together']
+      : ['Maintain steady consistency with Daily Learning Planner', 'Try higher-level Brain Gym & Vedic Maths challenges']
+    return res.json({
+      student: stu?.full_name || 'Student',
+      note: 'AI suggestions only — teachers make all academic decisions.',
+      strengths, needs_support: needsSupport, recommendations,
+    })
+  }
   const sid = Number(req.query.student_id) || getParentStudentIds(req.user.id)[0] || 1
   if (!canAccessStudent(req.user, sid)) return res.status(403).json({ error: 'Forbidden.' })
   const stu = db.prepare('SELECT full_name FROM students WHERE id = ?').get(sid)
@@ -376,7 +408,29 @@ router.post('/communication-draft', requireRole('Admin', 'Teacher'), (req, res) 
 })
 
 // 7. AI Syllabus Completion Tracker
-router.get('/syllabus-tracker', requireRole('Admin', 'Teacher'), (_req, res) => {
+router.get('/syllabus-tracker', requireRole('Admin', 'Teacher'), async (_req, res) => {
+  if (isPgConfigured()) {
+    const ay = await pgGet('SELECT id, name FROM academic_years WHERE is_active = TRUE LIMIT 1')
+    const rows = await pgAll(
+      `SELECT c.id AS chapter_id, c.title AS chapter_title, st.std_number, st.label AS standard_label,
+              sub.name AS subject_name, COALESCE(sp.is_completed, 0) AS is_completed, sp.completed_at
+       FROM chapters c
+       JOIN standards st ON st.id = c.standard_id
+       JOIN subjects sub ON sub.id = c.subject_id
+       LEFT JOIN syllabus_progress sp ON sp.chapter_id = c.id AND sp.academic_year_id = $1
+       ORDER BY st.std_number, sub.name, c.id`,
+      [ay?.id || 1]
+    )
+    const completed = rows.filter((r) => r.is_completed === 1 || r.is_completed === true).length
+    const total = rows.length
+    return res.json({
+      academic_year: ay?.name || '2026-27',
+      completed, total,
+      completion_pct: total ? Math.round((completed / total) * 100) : 0,
+      remaining_before_exam: rows.filter((r) => !r.is_completed).map((r) => `${r.standard_label} ${r.subject_name}: ${r.chapter_title}`),
+      chapters: rows,
+    })
+  }
   const ayId = db.prepare('SELECT id, name FROM academic_years WHERE is_active = 1 LIMIT 1').get()
   const rows = db.prepare(`
     SELECT c.id AS chapter_id, c.title AS chapter_title, st.std_number, st.label AS standard_label,
@@ -399,10 +453,25 @@ router.get('/syllabus-tracker', requireRole('Admin', 'Teacher'), (_req, res) => 
   })
 })
 
-router.post('/syllabus-tracker/toggle', requireRole('Admin', 'Teacher'), (req, res) => {
+router.post('/syllabus-tracker/toggle', requireRole('Admin', 'Teacher'), async (req, res) => {
   const chapterId = Number(req.body?.chapter_id)
-  const ayId = db.prepare('SELECT id FROM academic_years WHERE is_active = 1 LIMIT 1').get()?.id || 1
   const done = req.body?.is_completed ? 1 : 0
+  if (isPgConfigured()) {
+    const ay = await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE LIMIT 1')
+    const ayId = ay?.id || 1
+    await pgQuery(
+      `INSERT INTO syllabus_progress (chapter_id, academic_year_id, is_completed, completed_at, updated_by)
+       VALUES ($1, $2, $3, CASE WHEN $3 = 1 THEN CURRENT_DATE::TEXT ELSE NULL END, $4)
+       ON CONFLICT (chapter_id, academic_year_id) DO UPDATE SET
+         is_completed = EXCLUDED.is_completed,
+         completed_at = EXCLUDED.completed_at,
+         updated_by = EXCLUDED.updated_by`,
+      [chapterId, ayId, done, Number(req.user.id)]
+    )
+    logAudit(req.user.id, 'SYLLABUS_UPDATE', 'syllabus_progress', chapterId, `completed=${done}`)
+    return res.json({ ok: true })
+  }
+  const ayId = db.prepare('SELECT id FROM academic_years WHERE is_active = 1 LIMIT 1').get()?.id || 1
   db.prepare(`
     INSERT INTO syllabus_progress (chapter_id, academic_year_id, is_completed, completed_at, updated_by)
     VALUES (?, ?, ?, CASE WHEN ? = 1 THEN date('now') ELSE NULL END, ?)
@@ -441,9 +510,11 @@ router.post('/worksheet', requireRole('Admin', 'Teacher'), (req, res) => {
   })
 })
 
-router.get('/library-recommend', (req, res) => {
+router.get('/library-recommend', async (req, res) => {
   const q = String(req.query.q || '').trim().toLowerCase()
-  const books = db.prepare('SELECT title, author, category, available_copies FROM library_books').all()
+  const books = isPgConfigured()
+    ? await pgAll('SELECT title, author, category, available_copies FROM library_books')
+    : db.prepare('SELECT title, author, category, available_copies FROM library_books').all()
   const recs = q ? books.filter((b) => `${b.title} ${b.author} ${b.category}`.toLowerCase().includes(q)) : books
   return res.json({ recommendations: recs.length ? recs : books.slice(0, 3) })
 })
