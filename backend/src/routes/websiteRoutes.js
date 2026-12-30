@@ -486,28 +486,67 @@ router.post('/media/upload', requireRootAdmin, uploadLimiter, (req, res) => {
   })
 })
 
-router.get('/media', requireRootAdmin, (_req, res) => {
-  const rows = db
-    .prepare('SELECT id, original_name, media_type, mime_type, size_bytes, sha256, created_at FROM website_media ORDER BY id DESC LIMIT 100')
-    .all()
-    .map((m) => ({ ...m, url: `/api/website/media/${m.id}` }))
+router.get('/media', requireRootAdmin, async (_req, res) => {
+  const rows = (isPgConfigured()
+    ? await pgAll('SELECT id, original_name, media_type, mime_type, size_bytes, sha256, created_at FROM website_media ORDER BY id DESC LIMIT 100').catch(() => [])
+    : db.prepare('SELECT id, original_name, media_type, mime_type, size_bytes, sha256, created_at FROM website_media ORDER BY id DESC LIMIT 100').all()
+  ).map((m) => ({ ...m, url: `/api/website/media/${m.id}` }))
   return res.json({ media: rows })
 })
 
-router.delete('/media/:id', requireRootAdmin, (req, res) => {
+router.delete('/media/:id', requireRootAdmin, async (req, res) => {
   const id = Number(req.params.id)
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid media id.' })
-  db.prepare("UPDATE website_banners SET media_file_id = NULL, media_type = 'image' WHERE media_file_id = ?").run(id)
-  db.prepare('UPDATE website_gallery SET media_file_id = NULL WHERE media_file_id = ?').run(id)
-  db.prepare('DELETE FROM website_media WHERE id = ?').run(id)
+  if (isPgConfigured()) {
+    await pgQuery("UPDATE website_banners SET media_file_id = NULL, media_type = 'image' WHERE media_file_id = $1", [id]).catch(() => {})
+    await pgQuery('UPDATE website_gallery SET media_file_id = NULL WHERE media_file_id = $1', [id]).catch(() => {})
+    await pgQuery('DELETE FROM website_media WHERE id = $1', [id]).catch(() => {})
+  } else {
+    db.prepare("UPDATE website_banners SET media_file_id = NULL, media_type = 'image' WHERE media_file_id = ?").run(id)
+    db.prepare('UPDATE website_gallery SET media_file_id = NULL WHERE media_file_id = ?').run(id)
+    db.prepare('DELETE FROM website_media WHERE id = ?').run(id)
+  }
   logAudit(req.user.id, 'WEBSITE_MEDIA_DELETE', 'website_media', id, 'deleted')
   return res.json({ ok: true })
 })
 
-router.get('/settings', (_req, res) => res.json({ settings: getSettingsMap() }))
+router.get('/settings', async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll('SELECT key, value FROM website_settings').catch(() => [])
+    const settings = {}
+    for (const r of rows) settings[r.key] = r.value
+    return res.json({ settings })
+  }
+  return res.json({ settings: getSettingsMap() })
+})
 
-router.put('/settings', requireRootAdmin, (req, res) => {
+router.put('/settings', requireRootAdmin, async (req, res) => {
   const input = req.body?.settings || req.body || {}
+  if (isPgConfigured()) {
+    for (const [k, v] of Object.entries(input)) {
+      const key = String(k).slice(0, 60)
+      const val = key === 'maps_url'
+        ? (sanitizeSafeUrl(v, { allowEmpty: true, maxLength: 400 }) ?? '')
+        : String(v ?? '').slice(0, 2000)
+      await pgQuery(
+        `INSERT INTO website_settings (key, value, updated_at) VALUES ($1, $2, NOW()::TEXT)
+         ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()::TEXT`,
+        [key, val]
+      )
+    }
+    if (Object.prototype.hasOwnProperty.call(input, 'admission_status')) {
+      await pgQuery(
+        `INSERT INTO website_settings (key, value, updated_at) VALUES ('admissions_open', $1, NOW()::TEXT)
+         ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()::TEXT`,
+        [input.admission_status === 'Closed' ? 'false' : 'true']
+      )
+    }
+    logAudit(req.user.id, 'WEBSITE_SETTINGS_UPDATE', 'website_settings', null, Object.keys(input).join(','))
+    const rows = await pgAll('SELECT key, value FROM website_settings').catch(() => [])
+    const settings = {}
+    for (const r of rows) settings[r.key] = r.value
+    return res.json({ ok: true, settings })
+  }
   const upsert = db.prepare(`
     INSERT INTO website_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
@@ -527,8 +566,11 @@ router.put('/settings', requireRootAdmin, (req, res) => {
   return res.json({ ok: true, settings: getSettingsMap() })
 })
 
-router.get('/banners', (_req, res) => {
-  const rows = db.prepare('SELECT * FROM website_banners ORDER BY sort_order ASC, id ASC').all().map(mapBannerRow)
+router.get('/banners', async (_req, res) => {
+  const rows = (isPgConfigured()
+    ? await pgAll('SELECT * FROM website_banners ORDER BY sort_order ASC, id ASC').catch(() => [])
+    : db.prepare('SELECT * FROM website_banners ORDER BY sort_order ASC, id ASC').all()
+  ).map(mapBannerRow)
   res.json({ banners: rows })
 })
 
@@ -550,10 +592,23 @@ function validateBannerMediaInput(body) {
   return { mediaFileId: null, mediaType, imageUrl: safeImageUrl }
 }
 
-router.post('/banners', requireRootAdmin, (req, res) => {
+router.post('/banners', requireRootAdmin, async (req, res) => {
   const b = req.body || {}
   const title = String(b.title || '').trim().slice(0, 140)
   if (!title) return res.status(400).json({ error: 'Banner title is required.' })
+  if (isPgConfigured()) {
+    const safeImageUrl = sanitizeSafeUrl(b.image_url, { allowEmpty: true, maxLength: 400 })
+    if (safeImageUrl === null) return res.status(400).json({ error: 'Invalid media URL.' })
+    const maxSort = Number((await pgGet('SELECT COALESCE(MAX(sort_order), 0) AS m FROM website_banners').catch(() => null))?.m || 0)
+    const sortOrder = b.sort_order !== undefined && b.sort_order !== '' ? Number(b.sort_order) : maxSort + 1
+    const r = await pgGet(
+      `INSERT INTO website_banners (title, subtitle, cta_text, image_url, is_active, sort_order)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [title, String(b.subtitle || '').slice(0, 300), String(b.cta_text || 'Apply for Admission').slice(0, 60), safeImageUrl, b.is_active !== false && b.is_active !== 0, Number.isFinite(sortOrder) ? sortOrder : maxSort + 1]
+    )
+    logAudit(req.user.id, 'WEBSITE_BANNER_ADD', 'website_banners', r?.id, title)
+    return res.status(201).json({ ok: true, id: Number(r?.id) })
+  }
   const media = validateBannerMediaInput(b)
   if (media.error) return res.status(400).json({ error: media.error })
 
@@ -654,10 +709,14 @@ router.patch('/banners/:id/move', requireRootAdmin, (req, res) => {
   res.json({ ok: true })
 })
 
-router.delete('/banners/:id', requireRootAdmin, (req, res) => {
+router.delete('/banners/:id', requireRootAdmin, async (req, res) => {
   const id = Number(req.params.id)
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid banner id.' })
-  db.prepare('DELETE FROM website_banners WHERE id = ?').run(id)
+  if (isPgConfigured()) {
+    await pgQuery('DELETE FROM website_banners WHERE id = $1', [id])
+  } else {
+    db.prepare('DELETE FROM website_banners WHERE id = ?').run(id)
+  }
   logAudit(req.user.id, 'WEBSITE_BANNER_DELETE', 'website_banners', id, 'deleted')
   res.json({ ok: true })
 })
@@ -697,21 +756,27 @@ router.delete('/announcements/:id', async (req, res) => {
   res.json({ ok: true })
 })
 
-router.get('/gallery', (_req, res) => {
-  const rows = db
-    .prepare('SELECT * FROM website_gallery ORDER BY id DESC')
-    .all()
-    .map((g) => ({
-      ...g,
-      image_url: g.media_file_id ? `/api/website/media/${g.media_file_id}` : (sanitizeSafeUrl(g.image_url, { allowEmpty: true, maxLength: 400 }) || ''),
-    }))
+router.get('/gallery', async (_req, res) => {
+  const rows = (isPgConfigured()
+    ? await pgAll('SELECT * FROM website_gallery ORDER BY id DESC').catch(() => [])
+    : db.prepare('SELECT * FROM website_gallery ORDER BY id DESC').all()
+  ).map((g) => ({
+    ...g,
+    image_url: g.media_file_id ? `/api/website/media/${g.media_file_id}` : (sanitizeSafeUrl(g.image_url, { allowEmpty: true, maxLength: 400 }) || ''),
+  }))
   res.json({ gallery: rows })
 })
 
-router.post('/gallery', requireRootAdmin, (req, res) => {
+router.post('/gallery', requireRootAdmin, async (req, res) => {
   const b = req.body || {}
   const title = String(b.title || '').trim().slice(0, 120)
   if (!title) return res.status(400).json({ error: 'Gallery item title is required.' })
+  if (isPgConfigured()) {
+    const safeImageUrl = sanitizeSafeUrl(b.image_url, { allowEmpty: true, maxLength: 400 })
+    if (safeImageUrl === null) return res.status(400).json({ error: 'Invalid gallery image URL.' })
+    const r = await pgGet('INSERT INTO website_gallery (title, album, image_url) VALUES ($1, $2, $3) RETURNING id', [title, String(b.album || 'Campus Life').slice(0, 60), safeImageUrl])
+    return res.status(201).json({ ok: true, id: Number(r?.id) })
+  }
 
   let mediaFileId = null
   let safeImageUrl = ''
@@ -732,10 +797,14 @@ router.post('/gallery', requireRootAdmin, (req, res) => {
   res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
 })
 
-router.delete('/gallery/:id', requireRootAdmin, (req, res) => {
+router.delete('/gallery/:id', requireRootAdmin, async (req, res) => {
   const id = Number(req.params.id)
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid gallery item id.' })
-  db.prepare('DELETE FROM website_gallery WHERE id = ?').run(id)
+  if (isPgConfigured()) {
+    await pgQuery('DELETE FROM website_gallery WHERE id = $1', [id])
+  } else {
+    db.prepare('DELETE FROM website_gallery WHERE id = ?').run(id)
+  }
   res.json({ ok: true })
 })
 
