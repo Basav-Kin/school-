@@ -459,10 +459,39 @@ router.delete('/responsibilities/:id', async (req, res) => {
 })
 
 // Staff Attendance — Today's Dashboard (live from DB, supports all 6 statuses)
-router.get('/attendance/today', (req, res) => {
+router.get('/attendance/today', async (req, res) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
     ? String(req.query.date)
     : new Date().toISOString().slice(0, 10)
+
+  if (isPgConfigured()) {
+    const tRow = await pgGet(`
+      SELECT COUNT(*)::int AS c
+      FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, FALSE) = FALSE AND u.is_active = TRUE
+    `)
+    const totalStaff = tRow?.c || 0
+    const rows = await pgAll(
+      'SELECT status, COUNT(*)::int AS cnt FROM staff_attendance WHERE date = $1 GROUP BY status',
+      [date]
+    )
+    const counts = { present: 0, absent: 0, late_arrival: 0, half_day: 0, on_leave: 0, holiday: 0 }
+    for (const r of rows) {
+      if (r.status === 'Present') counts.present += r.cnt
+      else if (r.status === 'Absent') counts.absent += r.cnt
+      else if (r.status === 'Late Arrival' || r.status === 'Late') counts.late_arrival += r.cnt
+      else if (r.status === 'Half Day' || r.status === 'Half-day') counts.half_day += r.cnt
+      else if (r.status === 'On Leave' || r.status === 'Approved Leave') counts.on_leave += r.cnt
+      else if (r.status === 'Holiday') counts.holiday += r.cnt
+    }
+    const effectivePresent = counts.present + counts.late_arrival + counts.half_day
+    const attendancePct = totalStaff > 0 ? Math.round((effectivePresent / totalStaff) * 100) : 0
+    return res.json({
+      date, total_staff: totalStaff, ...counts,
+      marked_total: effectivePresent + counts.absent + counts.on_leave + counts.holiday,
+      attendance_pct: attendancePct,
+    })
+  }
 
   const totalStaff = db.prepare(`
     SELECT COUNT(*) AS c
@@ -512,24 +541,42 @@ router.get('/attendance/today', (req, res) => {
 })
 
 // Department-Wise Attendance breakdown (all configured departments + live counts)
-router.get('/attendance/by-department', (req, res) => {
+router.get('/attendance/by-department', async (req, res) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
     ? String(req.query.date)
     : new Date().toISOString().slice(0, 10)
 
-  const depts = db.prepare('SELECT name FROM staff_departments ORDER BY name').all().map((d) => d.name)
-  const staff = db.prepare(`
-    SELECT u.id,
-           COALESCE(sp.department, u.department, 'Administration') AS department,
-           sa.status,
-           sl.reason AS approved_leave_reason
-    FROM users u
-    JOIN roles r ON r.id = u.role_id
-    LEFT JOIN staff_profiles sp ON sp.user_id = u.id
-    LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date = ?
-    LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date = ? AND sl.status = 'Approved'
-    WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, 0) = 0 AND u.is_active = 1
-  `).all(date, date)
+  const depts = isPgConfigured()
+    ? (await pgAll('SELECT name FROM staff_departments ORDER BY name')).map((d) => d.name)
+    : db.prepare('SELECT name FROM staff_departments ORDER BY name').all().map((d) => d.name)
+  const staff = isPgConfigured()
+    ? await pgAll(
+        `SELECT u.id,
+                COALESCE(dep.name, udep.name, 'Administration') AS department,
+                sa.status,
+                sl.reason AS approved_leave_reason
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+         LEFT JOIN departments dep ON dep.id = sp.department_id
+         LEFT JOIN departments udep ON udep.id = u.department_id
+         LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date = $1
+         LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date = $1 AND sl.status = 'Approved'
+         WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, FALSE) = FALSE AND u.is_active = TRUE`,
+        [date]
+      )
+    : db.prepare(`
+        SELECT u.id,
+               COALESCE(sp.department, u.department, 'Administration') AS department,
+               sa.status,
+               sl.reason AS approved_leave_reason
+        FROM users u
+        JOIN roles r ON r.id = u.role_id
+        LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+        LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date = ?
+        LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date = ? AND sl.status = 'Approved'
+        WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, 0) = 0 AND u.is_active = 1
+      `).all(date, date)
 
   const bucket = new Map()
   for (const d of depts) {
@@ -561,32 +608,54 @@ router.get('/attendance/by-department', (req, res) => {
 })
 
 // Daily Staff Attendance Sheet (all employees + auto-detect approved leave as 'On Leave')
-router.get('/attendance/sheet', (req, res) => {
+router.get('/attendance/sheet', async (req, res) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
     ? String(req.query.date)
     : new Date().toISOString().slice(0, 10)
 
-  const staff = db.prepare(`
-    SELECT u.id, u.full_name, u.email, r.name AS role_name,
-           COALESCE(sp.staff_category, CASE WHEN r.name = 'Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) AS staff_category,
-           COALESCE(sp.department, u.department, 'Academics') AS department,
-           COALESCE(sp.designation, u.designation, r.name) AS designation,
-           COALESCE(sp.employee_id, u.employee_id, '') AS employee_id,
-           sa.status AS saved_status,
-           COALESCE(sa.remarks, '') AS saved_remarks,
-           sl.reason AS approved_leave_reason
-    FROM users u
-    JOIN roles r ON r.id = u.role_id
-    LEFT JOIN staff_profiles sp ON sp.user_id = u.id
-    LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date = ?
-    LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date = ? AND sl.status = 'Approved'
-    WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, 0) = 0 AND u.is_active = 1
-    ORDER BY u.full_name
-  `).all(date, date)
+  const staff = isPgConfigured()
+    ? await pgAll(
+        `SELECT u.id, u.full_name, u.email, r.name AS role_name,
+                COALESCE(sp.staff_category, CASE WHEN r.name = 'Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) AS staff_category,
+                COALESCE(dep.name, udep.name, 'Academics') AS department,
+                COALESCE(dg.name, udg.name, r.name) AS designation,
+                COALESCE(sp.employee_id, u.employee_id, '') AS employee_id,
+                sa.status AS saved_status,
+                COALESCE(sa.remarks, '') AS saved_remarks,
+                sl.reason AS approved_leave_reason
+         FROM users u
+         JOIN roles r ON r.id = u.role_id
+         LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+         LEFT JOIN departments dep ON dep.id = sp.department_id
+         LEFT JOIN departments udep ON udep.id = u.department_id
+         LEFT JOIN designations dg ON dg.id = sp.designation_id
+         LEFT JOIN designations udg ON udg.id = u.designation_id
+         LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date = $1
+         LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date = $1 AND sl.status = 'Approved'
+         WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, FALSE) = FALSE AND u.is_active = TRUE
+         ORDER BY u.full_name`,
+        [date]
+      )
+    : db.prepare(`
+        SELECT u.id, u.full_name, u.email, r.name AS role_name,
+               COALESCE(sp.staff_category, CASE WHEN r.name = 'Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) AS staff_category,
+               COALESCE(sp.department, u.department, 'Academics') AS department,
+               COALESCE(sp.designation, u.designation, r.name) AS designation,
+               COALESCE(sp.employee_id, u.employee_id, '') AS employee_id,
+               sa.status AS saved_status,
+               COALESCE(sa.remarks, '') AS saved_remarks,
+               sl.reason AS approved_leave_reason
+        FROM users u
+        JOIN roles r ON r.id = u.role_id
+        LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+        LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date = ?
+        LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date = ? AND sl.status = 'Approved'
+        WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, 0) = 0 AND u.is_active = 1
+        ORDER BY u.full_name
+      `).all(date, date)
 
   const rows = staff.map((s) => {
     const onApprovedLeave = Boolean(s.approved_leave_reason)
-    // Staff on approved leave automatically appear as On Leave (never Absent!)
     const status = onApprovedLeave ? 'On Leave' : (s.saved_status || 'Present')
     const remarks = onApprovedLeave && !s.saved_remarks
       ? `Approved Leave: ${s.approved_leave_reason}`
@@ -610,13 +679,41 @@ router.get('/attendance/sheet', (req, res) => {
 })
 
 // Bulk Save Staff Attendance for a selected date
-router.post('/attendance/bulk', (req, res) => {
+router.post('/attendance/bulk', async (req, res) => {
   const date = String(req.body?.date || '').trim()
   const entries = Array.isArray(req.body?.entries) ? req.body.entries : []
   const allowed = new Set(['Present', 'Absent', 'Late', 'Late Arrival', 'Half Day', 'Half-day', 'On Leave', 'Holiday'])
 
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || entries.length === 0) {
     return res.status(400).json({ error: 'Valid date and at least one attendance entry required.' })
+  }
+
+  if (isPgConfigured()) {
+    let saved = 0
+    for (const e of entries) {
+      const uid = Number(e?.staff_user_id)
+      if (!Number.isInteger(uid)) continue
+      const leave = await pgGet("SELECT reason FROM staff_leaves WHERE staff_user_id = $1 AND leave_date = $2 AND status = 'Approved'", [uid, date])
+      let status = String(e?.status || 'Present')
+      let remarks = String(e?.remarks || '').trim().slice(0, 250)
+      if (!allowed.has(status)) continue
+      if (leave && status === 'Absent') {
+        status = 'On Leave'
+        if (!remarks) remarks = `Approved Leave: ${leave.reason}`
+      }
+      await pgQuery(
+        `INSERT INTO staff_attendance (staff_user_id, date, status, remarks, marked_by)
+         VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (staff_user_id, date) DO UPDATE SET
+           status = EXCLUDED.status,
+           remarks = EXCLUDED.remarks,
+           marked_by = EXCLUDED.marked_by`,
+        [uid, date, normalizeAttStatus(status), remarks, Number(req.user.id)]
+      )
+      saved += 1
+    }
+    logAudit(req.user.id, 'STAFF_ATTENDANCE_BULK', 'staff_attendance', null, `${date} saved=${saved}`)
+    return res.json({ ok: true, date, saved })
   }
 
   const checkLeave = db.prepare("SELECT reason FROM staff_leaves WHERE staff_user_id = ? AND leave_date = ? AND status = 'Approved'")
@@ -637,7 +734,6 @@ router.post('/attendance/bulk', (req, res) => {
     let status = String(e?.status || 'Present')
     let remarks = String(e?.remarks || '').trim().slice(0, 250)
     if (!allowed.has(status)) continue
-    // Protect approved leave from accidentally being marked Absent
     if (leave && status === 'Absent') {
       status = 'On Leave'
       if (!remarks) remarks = `Approved Leave: ${leave.reason}`
