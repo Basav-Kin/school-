@@ -2,6 +2,7 @@ import crypto from 'node:crypto'
 import path from 'node:path'
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { logAudit, requireAuth, requireRole } from '../auth.js'
 import { publicLookupLimiter, publicWriteLimiter, sanitizeSafeUrl, uploadLimiter } from '../securityMiddleware.js'
 
@@ -282,7 +283,32 @@ router.get('/media/:id', (req, res) => {
   return res.end(buf)
 })
 
-router.get('/public', (_req, res) => {
+router.get('/public', async (_req, res) => {
+  if (isPgConfigured()) {
+    const sRows = await pgAll('SELECT key, value FROM website_settings').catch(() => [])
+    const settings = {}
+    for (const r of sRows) settings[r.key] = r.value
+    const banners = (await pgAll('SELECT * FROM website_banners WHERE is_active = TRUE ORDER BY sort_order ASC, id ASC').catch(() => [])).map(mapBannerRow)
+    const announcements = await pgAll('SELECT id, title, body, category, created_at FROM website_announcements WHERE is_public = TRUE ORDER BY id DESC LIMIT 10').catch(() => [])
+    const gallery = (await pgAll('SELECT id, title, album, image_url, media_file_id, created_at FROM website_gallery ORDER BY id DESC LIMIT 24').catch(() => [])).map((g) => ({
+      id: g.id, title: g.title, album: g.album,
+      image_url: g.media_file_id ? `/api/website/media/${g.media_file_id}` : (sanitizeSafeUrl(g.image_url, { allowEmpty: true, maxLength: 400 }) || ''),
+      created_at: g.created_at,
+    }))
+    const counts = await pgGet(`
+      SELECT
+        (SELECT COUNT(*)::int FROM students WHERE status = 'Active') AS students,
+        (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher' AND u.is_active = TRUE) AS teachers,
+        (SELECT COUNT(*)::int FROM divisions) AS classes,
+        (SELECT COALESCE(SUM(total_copies), 0)::int FROM library_books) AS library_books
+    `).catch(() => ({ students: 0, teachers: 0, classes: 0, library_books: 0 }))
+    const upcomingEvents = await pgAll(
+      `SELECT id, title, event_type, event_date, COALESCE(description, '') AS description
+       FROM school_events WHERE event_date >= CURRENT_DATE - INTERVAL '1 day'
+       ORDER BY event_date ASC LIMIT 6`
+    ).catch(() => [])
+    return res.json({ settings, banners, announcements, gallery, stats: counts, upcoming_events: upcomingEvents })
+  }
   const settings = getSettingsMap()
   const banners = db
     .prepare('SELECT * FROM website_banners WHERE is_active = 1 ORDER BY sort_order ASC, id ASC')
@@ -327,19 +353,19 @@ router.get('/public', (_req, res) => {
 })
 
 // Public admission enquiry status lookup by reference number (no personal contact info leaked)
-router.get('/enquiry/:refNo', publicLookupLimiter, (req, res) => {
+router.get('/enquiry/:refNo', publicLookupLimiter, async (req, res) => {
   const refNo = String(req.params.refNo || '').trim().toUpperCase().slice(0, 32)
   if (!/^ENQ-\d{4}-\d{4}$/.test(refNo)) {
     return res.status(400).json({ error: 'Enter a valid reference number (e.g. ENQ-2026-1234).' })
   }
-  const row = db
-    .prepare('SELECT ref_no, standard_label, status, created_at FROM website_enquiries WHERE UPPER(ref_no) = ? LIMIT 1')
-    .get(refNo)
+  const row = isPgConfigured()
+    ? await pgGet('SELECT ref_no, standard_label, status, created_at FROM website_enquiries WHERE UPPER(ref_no) = $1 LIMIT 1', [refNo])
+    : db.prepare('SELECT ref_no, standard_label, status, created_at FROM website_enquiries WHERE UPPER(ref_no) = ? LIMIT 1').get(refNo)
   if (!row) return res.status(404).json({ error: 'No admission enquiry found with that reference number.' })
   return res.json({ enquiry: row })
 })
 
-router.post('/enquiry', publicWriteLimiter, (req, res) => {
+router.post('/enquiry', publicWriteLimiter, async (req, res) => {
   // Silent honeypot blocks automated form-spam bots without alerting them
   if (String(req.body?.website_url || '').trim().length > 0) {
     return res.status(201).json({
@@ -364,14 +390,25 @@ router.post('/enquiry', publicWriteLimiter, (req, res) => {
   }
 
   const refNo = `ENQ-${new Date().getFullYear()}-${crypto.randomInt(1000, 9999)}`
-  const r = db.prepare(`
-    INSERT INTO website_enquiries (ref_no, student_name, parent_name, phone, email, standard_label, message, status)
-    VALUES (?, ?, ?, ?, ?, ?, ?, 'New')
-  `).run(refNo, studentName, parentName, phone, email, standardLabel, message)
+  let id
+  if (isPgConfigured()) {
+    const row = await pgGet(
+      `INSERT INTO website_enquiries (ref_no, student_name, parent_name, phone, email, standard_label, message, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'New') RETURNING id`,
+      [refNo, studentName, parentName, phone, email, standardLabel, message]
+    )
+    id = Number(row?.id)
+  } else {
+    const r = db.prepare(`
+      INSERT INTO website_enquiries (ref_no, student_name, parent_name, phone, email, standard_label, message, status)
+      VALUES (?, ?, ?, ?, ?, ?, ?, 'New')
+    `).run(refNo, studentName, parentName, phone, email, standardLabel, message)
+    id = Number(r.lastInsertRowid)
+  }
 
   return res.status(201).json({
     ok: true,
-    id: Number(r.lastInsertRowid),
+    id,
     ref_no: refNo,
     message: `Thank you! Your admission enquiry reference number is ${refNo}. Our school office will contact you shortly.`,
   })
@@ -625,24 +662,38 @@ router.delete('/banners/:id', requireRootAdmin, (req, res) => {
   res.json({ ok: true })
 })
 
-router.get('/announcements', (_req, res) => {
-  res.json({ announcements: db.prepare('SELECT * FROM website_announcements ORDER BY id DESC').all() })
+router.get('/announcements', async (_req, res) => {
+  const announcements = isPgConfigured()
+    ? await pgAll('SELECT * FROM website_announcements ORDER BY id DESC')
+    : db.prepare('SELECT * FROM website_announcements ORDER BY id DESC').all()
+  res.json({ announcements })
 })
 
-router.post('/announcements', (req, res) => {
+router.post('/announcements', async (req, res) => {
   const b = req.body || {}
   const title = String(b.title || '').trim().slice(0, 160)
   if (!title) return res.status(400).json({ error: 'Announcement title is required.' })
-  const r = db.prepare('INSERT INTO website_announcements (title, body, category, is_public, created_by) VALUES (?, ?, ?, ?, ?)')
-    .run(title, String(b.body || '').slice(0, 500), String(b.category || 'Announcement').slice(0, 40), b.is_public === false ? 0 : 1, req.user.id)
-  logAudit(req.user.id, 'WEBSITE_ANNOUNCEMENT_ADD', 'website_announcements', r.lastInsertRowid, title)
-  res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
+  let id
+  if (isPgConfigured()) {
+    const row = await pgGet(
+      'INSERT INTO website_announcements (title, body, category, is_public) VALUES ($1, $2, $3, $4) RETURNING id',
+      [title, String(b.body || '').slice(0, 500), String(b.category || 'Announcement').slice(0, 40), b.is_public !== false]
+    )
+    id = Number(row?.id)
+  } else {
+    const r = db.prepare('INSERT INTO website_announcements (title, body, category, is_public, created_by) VALUES (?, ?, ?, ?, ?)')
+      .run(title, String(b.body || '').slice(0, 500), String(b.category || 'Announcement').slice(0, 40), b.is_public === false ? 0 : 1, req.user.id)
+    id = Number(r.lastInsertRowid)
+  }
+  logAudit(req.user.id, 'WEBSITE_ANNOUNCEMENT_ADD', 'website_announcements', id, title)
+  res.status(201).json({ ok: true, id })
 })
 
-router.delete('/announcements/:id', (req, res) => {
+router.delete('/announcements/:id', async (req, res) => {
   const id = Number(req.params.id)
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid announcement id.' })
-  db.prepare('DELETE FROM website_announcements WHERE id = ?').run(id)
+  if (isPgConfigured()) await pgQuery('DELETE FROM website_announcements WHERE id = $1', [id])
+  else db.prepare('DELETE FROM website_announcements WHERE id = ?').run(id)
   res.json({ ok: true })
 })
 
@@ -688,25 +739,30 @@ router.delete('/gallery/:id', requireRootAdmin, (req, res) => {
   res.json({ ok: true })
 })
 
-router.get('/enquiries', (_req, res) => {
-  res.json({ enquiries: db.prepare('SELECT * FROM website_enquiries ORDER BY id DESC').all() })
+router.get('/enquiries', async (_req, res) => {
+  const enquiries = isPgConfigured()
+    ? await pgAll('SELECT * FROM website_enquiries ORDER BY id DESC')
+    : db.prepare('SELECT * FROM website_enquiries ORDER BY id DESC').all()
+  res.json({ enquiries })
 })
 
-router.patch('/enquiries/:id', (req, res) => {
+router.patch('/enquiries/:id', async (req, res) => {
   const id = Number(req.params.id)
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid enquiry id.' })
   const status = String(req.body?.status || '')
   const allowed = ['New', 'Contacted', 'Interested', 'Application Submitted', 'Approved', 'Rejected']
   if (!allowed.includes(status)) return res.status(400).json({ error: 'Invalid status.' })
-  db.prepare('UPDATE website_enquiries SET status = ? WHERE id = ?').run(status, id)
+  if (isPgConfigured()) await pgQuery('UPDATE website_enquiries SET status = $1 WHERE id = $2', [status, id])
+  else db.prepare('UPDATE website_enquiries SET status = ? WHERE id = ?').run(status, id)
   logAudit(req.user.id, 'WEBSITE_ENQUIRY_STATUS', 'website_enquiries', id, status)
   res.json({ ok: true, status })
 })
 
-router.delete('/enquiries/:id', (req, res) => {
+router.delete('/enquiries/:id', async (req, res) => {
   const id = Number(req.params.id)
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid enquiry id.' })
-  db.prepare('DELETE FROM website_enquiries WHERE id = ?').run(id)
+  if (isPgConfigured()) await pgQuery('DELETE FROM website_enquiries WHERE id = $1', [id])
+  else db.prepare('DELETE FROM website_enquiries WHERE id = ?').run(id)
   logAudit(req.user.id, 'WEBSITE_ENQUIRY_DELETE', 'website_enquiries', id, 'deleted')
   res.json({ ok: true })
 })
