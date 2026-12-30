@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { logAudit, requireAuth, requireRole } from '../auth.js'
 
 const VALID_TYPES = new Set([
@@ -213,7 +214,22 @@ const router = Router()
 router.use(requireAuth)
 
 // Audience metadata for Event Form
-router.get('/meta', (_req, res) => {
+router.get('/meta', async (_req, res) => {
+  if (isPgConfigured()) {
+    const standards = await pgAll('SELECT id, std_number, label FROM standards ORDER BY std_number')
+    const divisions = await pgAll(`
+      SELECT d.id, d.standard_id, st.label || '-' || d.name AS label
+      FROM divisions d JOIN standards st ON st.id = d.standard_id
+      ORDER BY st.std_number, d.name
+    `)
+    const users = await pgAll(`
+      SELECT u.id, u.full_name, u.email, r.name AS role_name
+      FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE u.is_active = TRUE
+      ORDER BY r.name, u.full_name
+    `)
+    return res.json({ standards, divisions, users })
+  }
   const standards = db.prepare('SELECT id, std_number, label FROM standards ORDER BY std_number').all()
   const divisions = db.prepare(`
     SELECT d.id, d.standard_id, st.label || '-' || d.name AS label
@@ -230,7 +246,20 @@ router.get('/meta', (_req, res) => {
 })
 
 // Role & audience-filtered events list
-router.get('/events', (req, res) => {
+router.get('/events', async (req, res) => {
+  if (isPgConfigured()) {
+    const all = await pgAll(`
+      SELECT e.*,
+             (SELECT COUNT(*)::int FROM platform_notifications pn WHERE pn.event_id = e.id AND pn.notif_type = 'published') AS notified_count,
+             (SELECT COUNT(*)::int FROM platform_notifications pn WHERE pn.event_id = e.id AND pn.notif_type = 'published' AND pn.is_read = TRUE) AS read_count
+      FROM school_events e
+      ORDER BY e.event_date DESC, e.id DESC
+    `).catch(() => [])
+    if (req.user.role === 'Admin') {
+      return res.json({ events: all.map((e) => ({ ...e, standard_ids: [], division_ids: [], user_ids: [] })) })
+    }
+    return res.json({ events: all.filter((e) => e.status === 'Published') })
+  }
   const all = db.prepare(`
     SELECT e.*,
            (SELECT COUNT(*) FROM platform_notifications pn WHERE pn.event_id = e.id AND pn.notif_type = 'published') AS notified_count,
@@ -251,7 +280,6 @@ router.get('/events', (req, res) => {
     return res.json({ events: enriched })
   }
 
-  // Non-admins only see Published events targeted at them (strict server-side enforcement!)
   const visible = all.filter((e) => {
     if (e.status !== 'Published') return false
     const recipients = resolveAudienceUserIds(e.id, e.audience_type || 'entire_school')
@@ -428,10 +456,30 @@ router.get('/events/:id/status', requireRole('Admin'), (req, res) => {
 })
 
 // Unified Global Notification Bell API (ALL roles, paginated!)
-router.get('/notifications', (req, res) => {
+router.get('/notifications', async (req, res) => {
   const page = Math.max(1, Number(req.query.page) || 1)
   const limit = Math.min(50, Math.max(5, Number(req.query.limit) || 15))
   const offset = (page - 1) * limit
+
+  if (isPgConfigured()) {
+    const items = await pgAll(
+      `SELECT pn.id, pn.event_id, pn.notif_type, pn.title, pn.body, pn.is_read, pn.created_at,
+              e.event_type, e.event_date
+       FROM platform_notifications pn
+       LEFT JOIN school_events e ON e.id = pn.event_id
+       WHERE pn.recipient_user_id = $1
+       ORDER BY pn.id DESC
+       LIMIT $2 OFFSET $3`,
+      [Number(req.user.id), limit, offset]
+    ).catch(() => [])
+    const counts = await pgGet(
+      `SELECT
+        (SELECT COUNT(*)::int FROM platform_notifications WHERE recipient_user_id = $1 AND is_read = FALSE) AS unread_count,
+        (SELECT COUNT(*)::int FROM platform_notifications WHERE recipient_user_id = $1) AS total`,
+      [Number(req.user.id)]
+    ).catch(() => ({ unread_count: 0, total: 0 }))
+    return res.json({ notifications: items, unread_count: counts?.unread_count || 0, total: counts?.total || 0, page, limit })
+  }
 
   const items = db.prepare(`
     SELECT pn.id, pn.event_id, pn.notif_type, pn.title, pn.body, pn.is_read, pn.created_at,
@@ -448,14 +496,22 @@ router.get('/notifications', (req, res) => {
   return res.json({ notifications: items, unread_count: unreadCount, total, page, limit })
 })
 
-router.patch('/notifications/:id/read', (req, res) => {
+router.patch('/notifications/:id/read', async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    await pgQuery('UPDATE platform_notifications SET is_read = TRUE, read_at = NOW() WHERE id = $1 AND recipient_user_id = $2', [id, Number(req.user.id)])
+    return res.json({ ok: true })
+  }
   db.prepare("UPDATE platform_notifications SET is_read = 1, read_at = datetime('now') WHERE id = ? AND recipient_user_id = ?")
     .run(id, req.user.id)
   return res.json({ ok: true })
 })
 
-router.patch('/notifications/read-all', (req, res) => {
+router.patch('/notifications/read-all', async (req, res) => {
+  if (isPgConfigured()) {
+    await pgQuery('UPDATE platform_notifications SET is_read = TRUE, read_at = NOW() WHERE recipient_user_id = $1 AND is_read = FALSE', [Number(req.user.id)])
+    return res.json({ ok: true })
+  }
   db.prepare("UPDATE platform_notifications SET is_read = 1, read_at = datetime('now') WHERE recipient_user_id = ? AND is_read = 0")
     .run(req.user.id)
   return res.json({ ok: true })
