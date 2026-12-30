@@ -81,7 +81,7 @@ const router = Router()
 router.use(requireAuth, requireRole('Teacher', 'Admin'))
 
 // Complete Today's Overview (filtered by date, class, subject, responsibility)
-router.get('/todays-overview', (req, res) => {
+router.get('/todays-overview', async (req, res) => {
   const tid = req.user.id
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
     ? String(req.query.date)
@@ -89,6 +89,156 @@ router.get('/todays-overview', (req, res) => {
   const filterDivId = req.query.division_id ? Number(req.query.division_id) : null
   const filterSubId = req.query.subject_id ? Number(req.query.subject_id) : null
   const responsibility = String(req.query.responsibility || 'all') // all | class | subject
+
+  if (isPgConfigured()) {
+    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
+    const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
+    const dayName = dayNames[new Date(`${date}T00:00:00Z`).getUTCDay()]
+    const nowTime = new Date().toTimeString().slice(0, 5)
+    const todayStr = new Date().toISOString().slice(0, 10)
+
+    const class_teacher_of = await pgAll(`
+      SELECT cta.division_id, st.label || '-' || d.name AS class_label
+      FROM class_teacher_assignments cta
+      JOIN divisions d ON d.id = cta.division_id JOIN standards st ON st.id = d.standard_id
+      WHERE cta.teacher_user_id = $1 AND cta.academic_year_id = $2 AND cta.is_active = TRUE
+      ORDER BY st.std_number, d.name
+    `, [tid, activeYearId]).catch(() => [])
+
+    const subject_assignments = await pgAll(`
+      SELECT ta.division_id, ta.subject_id, st.label || '-' || d.name AS class_label, sub.name AS subject_name
+      FROM teacher_assignments ta
+      JOIN divisions d ON d.id = ta.division_id JOIN standards st ON st.id = d.standard_id JOIN subjects sub ON sub.id = ta.subject_id
+      WHERE ta.teacher_user_id = $1 AND ta.academic_year_id = $2 AND COALESCE(ta.is_active, TRUE) = TRUE
+      ORDER BY st.std_number, d.name, sub.name
+    `, [tid, activeYearId]).catch(() => [])
+
+    const ctDivIds = class_teacher_of.map((c) => Number(c.division_id))
+    const stDivIds = subject_assignments.map((s) => Number(s.division_id))
+    let divIds = [...new Set([...ctDivIds, ...stDivIds])]
+    if (responsibility === 'class') divIds = ctDivIds
+    if (responsibility === 'subject') divIds = stDivIds
+    if (filterDivId) divIds = divIds.filter((id) => id === filterDivId)
+
+    const ttConds = ['t.teacher_user_id = $1', 't.day_of_week = $2']
+    const ttParams = [tid, dayName]
+    if (filterDivId) { ttParams.push(filterDivId); ttConds.push(`t.division_id = $${ttParams.length}`) }
+    if (filterSubId) { ttParams.push(filterSubId); ttConds.push(`t.subject_id = $${ttParams.length}`) }
+
+    const timetable = (await pgAll(`
+      SELECT t.id, t.division_id, t.subject_id, t.start_time, t.end_time,
+             st.label || '-' || d.name AS class_label, sub.name AS subject_name, COALESCE(r.name, '—') AS room_name
+      FROM timetables t
+      JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
+      JOIN subjects sub ON sub.id = t.subject_id LEFT JOIN rooms r ON r.id = t.room_id
+      WHERE ${ttConds.join(' AND ')} ORDER BY t.start_time
+    `, ttParams).catch(() => [])).map((p, idx) => ({
+      ...p,
+      period_no: idx + 1,
+      status: date < todayStr ? 'Completed' : (date === todayStr && p.end_time <= nowTime ? 'Completed' : 'Upcoming'),
+    }))
+
+    const completedClasses = timetable.filter((p) => p.status === 'Completed').length
+    const remainingClasses = timetable.length - completedClasses
+
+    const attPh = divIds.map((_, i) => `$${i + 4}`).join(',')
+    const attendance_by_class = divIds.length > 0
+      ? await pgAll(`
+          SELECT d.id, st.label || '-' || d.name AS class_label,
+                 (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = d.id AND se.status = 'Active') AS total,
+                 (SELECT COUNT(*)::int FROM attendance a WHERE a.division_id = d.id AND a.date::text = $1) AS marked,
+                 (SELECT COUNT(*)::int FROM attendance a JOIN attendance_statuses ast ON ast.id = a.status_id WHERE a.division_id = d.id AND a.date::text = $2 AND ast.name IN ('Present', 'Late', 'Half-day')) AS present,
+                 (SELECT COUNT(*)::int FROM attendance a JOIN attendance_statuses ast ON ast.id = a.status_id WHERE a.division_id = d.id AND a.date::text = $3 AND ast.name = 'Absent') AS absent
+          FROM divisions d JOIN standards st ON st.id = d.standard_id
+          WHERE d.id IN (${attPh}) ORDER BY st.std_number, d.name
+        `, [date, date, date, ...divIds]).catch(() => [])
+      : []
+
+    const totalStu = attendance_by_class.reduce((a, b) => a + Number(b.total || 0), 0)
+    const presentStu = attendance_by_class.reduce((a, b) => a + Number(b.present || 0), 0)
+    const markedStu = attendance_by_class.reduce((a, b) => a + Number(b.marked || 0), 0)
+
+    const updPh = divIds.map((_, i) => `$${i + 1}`).join(',')
+    const student_updates = divIds.length > 0
+      ? await pgAll(`
+          SELECT a.id, s.full_name AS student_name, st.label || '-' || d.name AS class_label,
+                 ast.name AS status, COALESCE(a.remarks, '') AS remarks
+          FROM attendance a JOIN students s ON s.id = a.student_id
+          JOIN divisions d ON d.id = a.division_id JOIN standards st ON st.id = d.standard_id
+          JOIN attendance_statuses ast ON ast.id = a.status_id
+          WHERE a.division_id IN (${updPh}) AND a.date::text = $${divIds.length + 1} AND ast.name IN ('Absent', 'Late', 'Half-day')
+          ORDER BY ast.name, s.full_name
+        `, [...divIds, date]).catch(() => [])
+      : []
+
+    const hwConds = ['h.teacher_user_id = $1']
+    const hwParams = [tid]
+    if (filterDivId) { hwParams.push(filterDivId); hwConds.push(`h.division_id = $${hwParams.length}`) }
+    if (filterSubId) { hwParams.push(filterSubId); hwConds.push(`h.subject_id = $${hwParams.length}`) }
+    const homework_list = await pgAll(`
+      SELECT h.id, h.title, h.due_date, st.label || '-' || d.name AS class_label, sub.name AS subject_name,
+             (SELECT COUNT(*)::int FROM homework_submissions hs WHERE hs.homework_id = h.id) AS submitted_count,
+             (SELECT COUNT(*)::int FROM homework_submissions hs WHERE hs.homework_id = h.id AND hs.status != 'Evaluated') AS pending_review
+      FROM homework h JOIN divisions d ON d.id = h.division_id JOIN standards st ON st.id = d.standard_id JOIN subjects sub ON sub.id = h.subject_id
+      WHERE ${hwConds.join(' AND ')} ORDER BY h.id DESC LIMIT 6
+    `, hwParams).catch(() => [])
+    const hwToReview = homework_list.reduce((a, b) => a + Number(b.pending_review || 0), 0)
+
+    const parent_messages = await pgAll(`
+      SELECT m.id, m.body, m.created_at, u.full_name AS sender_name
+      FROM messages m JOIN users u ON u.id = m.sender_id
+      WHERE m.recipient_id = $1 OR m.sender_id = $2 ORDER BY m.id DESC LIMIT 5
+    `, [tid, tid]).catch(() => [])
+    const announcements = await pgAll('SELECT id, title, body, created_at FROM notices ORDER BY id DESC LIMIT 5').catch(() => [])
+    const upcoming_events = await pgAll(`
+      SELECT id, title, event_date, event_type FROM school_events
+      WHERE COALESCE(status, 'Published') = 'Published' AND event_date::text >= $1 ORDER BY event_date ASC LIMIT 5
+    `, [date]).catch(() => [])
+    const upcoming_exams = await pgAll(`
+      SELECT e.id, e.name, e.start_date, COALESCE(et.name, 'Exam') AS exam_type
+      FROM exams e LEFT JOIN exam_types et ON et.id = e.exam_type_id ORDER BY e.start_date ASC LIMIT 5
+    `).catch(() => [])
+
+    const smart_learning = divIds.length > 0
+      ? {
+          abacus: Number((await pgGet(`SELECT COUNT(*) AS c FROM abacus_attempts aa JOIN student_enrollments se ON se.student_id = aa.student_id AND se.status = 'Active' WHERE se.division_id IN (${updPh})`, divIds).catch(() => null))?.c || 0),
+          vedic: Number((await pgGet(`SELECT COUNT(*) AS c FROM vedic_progress vp JOIN student_enrollments se ON se.student_id = vp.student_id AND se.status = 'Active' WHERE se.division_id IN (${updPh})`, divIds).catch(() => null))?.c || 0),
+          brain_gym: Number((await pgGet(`SELECT COUNT(*) AS c FROM brain_gym_scores bg JOIN student_enrollments se ON se.student_id = bg.student_id AND se.status = 'Active' WHERE se.division_id IN (${updPh})`, divIds).catch(() => null))?.c || 0),
+          quizzes: Number((await pgGet(`SELECT COUNT(*) AS c FROM quiz_attempts qa JOIN student_enrollments se ON se.student_id = qa.student_id AND se.status = 'Active' WHERE se.division_id IN (${updPh})`, divIds).catch(() => null))?.c || 0),
+          ai_teacher: Number((await pgGet(`SELECT COUNT(*) AS c FROM ai_teacher_history ai JOIN student_enrollments se ON se.student_id = ai.student_id AND se.status = 'Active' WHERE se.division_id IN (${updPh})`, divIds).catch(() => null))?.c || 0),
+        }
+      : { abacus: 0, vedic: 0, brain_gym: 0, quizzes: 0, ai_teacher: 0 }
+
+    const notifications = await pgAll(`
+      SELECT id, notif_type, title, body, is_read, created_at FROM platform_notifications
+      WHERE recipient_user_id = $1 ORDER BY id DESC LIMIT 6
+    `, [tid]).catch(() => [])
+
+    const tasks = []
+    for (const a of attendance_by_class) {
+      if (a.total > 0 && a.marked < a.total) tasks.push({ id: `att-${a.id}`, status: 'Pending', label: `Complete attendance for ${a.class_label} (${a.marked}/${a.total} marked)` })
+      else if (a.total > 0) tasks.push({ id: `att-${a.id}`, status: 'Completed', label: `Attendance submitted for ${a.class_label}` })
+    }
+    if (hwToReview > 0) tasks.push({ id: 'hw-rev', status: 'Pending', label: `Review ${hwToReview} pending homework submission(s)` })
+    if (remainingClasses > 0) tasks.push({ id: 'tt-rem', status: 'Upcoming', label: `${remainingClasses} class period(s) remaining on ${dayName}` })
+    if (completedClasses > 0) tasks.push({ id: 'tt-done', status: 'Completed', label: `${completedClasses} class period(s) completed` })
+
+    return res.json({
+      date, day_name: dayName,
+      filters: {
+        classes: [...new Map([...class_teacher_of, ...subject_assignments].map((c) => [c.division_id, { id: c.division_id, label: c.class_label }])).values()],
+        subjects: [...new Map(subject_assignments.map((s) => [s.subject_id, { id: s.subject_id, label: s.subject_name }])).values()],
+      },
+      kpis: {
+        todays_classes: timetable.length, completed_classes: completedClasses, remaining_classes: remainingClasses,
+        attendance_present: presentStu, attendance_total: totalStu, attendance_unrecorded: Math.max(0, totalStu - markedStu),
+        homework_to_review: hwToReview, parent_messages: parent_messages.length,
+        unread_notifications: notifications.filter((n) => !n.is_read).length,
+      },
+      class_teacher_of, subject_assignments, timetable, attendance_by_class, student_updates,
+      homework_list, upcoming_exams, parent_messages, smart_learning, tasks, upcoming_events, announcements, notifications,
+    })
+  }
   const activeYearId = db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
 
   const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
@@ -299,11 +449,94 @@ router.get('/todays-overview', (req, res) => {
 })
 
 // Unified 12-Widget Teacher Dashboard (live DB data, strictly scoped to teacher's responsibilities)
-router.get('/dashboard', (req, res) => {
+router.get('/dashboard', async (req, res) => {
   const tid = req.user.id
   const today = new Date().toISOString().slice(0, 10)
   const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
   const todayName = dayNames[new Date().getDay()]
+  if (isPgConfigured()) {
+    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
+    const subject_assignments = await pgAll(`
+      SELECT ta.id, ta.division_id, ta.subject_id, st.label || '-' || d.name AS class_label, sub.name AS subject_name,
+             (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = ta.division_id AND se.status = 'Active') AS student_count
+      FROM teacher_assignments ta JOIN divisions d ON d.id = ta.division_id JOIN standards st ON st.id = d.standard_id JOIN subjects sub ON sub.id = ta.subject_id
+      WHERE ta.teacher_user_id = $1 AND ta.academic_year_id = $2 AND COALESCE(ta.is_active, TRUE) = TRUE
+      ORDER BY st.std_number, d.name, sub.name
+    `, [tid, activeYearId]).catch(() => [])
+    const class_teacher_of = await pgAll(`
+      SELECT cta.id, cta.division_id, st.label || '-' || d.name AS class_label,
+             (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = cta.division_id AND se.status = 'Active') AS student_count,
+             (SELECT COUNT(*)::int FROM attendance a JOIN attendance_statuses ast ON ast.id = a.status_id WHERE a.division_id = cta.division_id AND a.date::text = $1 AND ast.name IN ('Present', 'Late', 'Half-day')) AS present_today,
+             (SELECT COUNT(*)::int FROM attendance a WHERE a.division_id = cta.division_id AND a.date::text = $2) AS marked_today
+      FROM class_teacher_assignments cta JOIN divisions d ON d.id = cta.division_id JOIN standards st ON st.id = d.standard_id
+      WHERE cta.teacher_user_id = $3 AND cta.academic_year_id = $4 AND cta.is_active = TRUE
+      ORDER BY st.std_number, d.name
+    `, [today, today, tid, activeYearId]).catch(() => [])
+    const assignedDivIds = [...new Set([...subject_assignments.map((s) => Number(s.division_id)), ...class_teacher_of.map((c) => Number(c.division_id))])]
+    const distinctSubjects = [...new Set(subject_assignments.map((s) => s.subject_name))]
+    const ph1 = assignedDivIds.map((_, i) => `$${i + 1}`).join(',')
+    const ph3 = assignedDivIds.map((_, i) => `$${i + 3}`).join(',')
+    const assigned_students_count = assignedDivIds.length > 0
+      ? Number((await pgGet(`SELECT COUNT(DISTINCT se.student_id) AS c FROM student_enrollments se JOIN students s ON s.id = se.student_id WHERE se.division_id IN (${ph1}) AND se.status = 'Active' AND s.status = 'Active'`, assignedDivIds).catch(() => null))?.c || 0)
+      : 0
+    const todays_timetable = await pgAll(`
+      SELECT t.id, t.start_time, t.end_time, st.label || '-' || d.name AS class_label, sub.name AS subject_name, COALESCE(r.name, '—') AS room_name
+      FROM timetables t JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id JOIN subjects sub ON sub.id = t.subject_id LEFT JOIN rooms r ON r.id = t.room_id
+      WHERE t.teacher_user_id = $1 AND t.day_of_week = $2 ORDER BY t.start_time
+    `, [tid, todayName]).catch(() => [])
+    const attendance_status = assignedDivIds.length > 0
+      ? await pgAll(`
+          SELECT d.id, st.label || '-' || d.name AS class_label,
+                 (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = d.id AND se.status = 'Active') AS total,
+                 (SELECT COUNT(*)::int FROM attendance a WHERE a.division_id = d.id AND a.date::text = $1) AS marked,
+                 (SELECT COUNT(*)::int FROM attendance a JOIN attendance_statuses ast ON ast.id = a.status_id WHERE a.division_id = d.id AND a.date::text = $2 AND ast.name IN ('Present', 'Late', 'Half-day')) AS present
+          FROM divisions d JOIN standards st ON st.id = d.standard_id WHERE d.id IN (${ph3}) ORDER BY st.std_number, d.name
+        `, [today, today, ...assignedDivIds]).catch(() => [])
+      : []
+    const pending_hw_reviews = await pgAll(`
+      SELECT hs.id, h.title, s.full_name AS student_name, hs.submitted_at
+      FROM homework_submissions hs JOIN homework h ON h.id = hs.homework_id JOIN students s ON s.id = hs.student_id
+      WHERE h.teacher_user_id = $1 AND hs.status != 'Evaluated' ORDER BY hs.id DESC LIMIT 6
+    `, [tid]).catch(() => [])
+    const upcoming_exams = await pgAll(`
+      SELECT e.id, e.name, e.start_date, COALESCE(et.name, 'Exam') AS exam_type
+      FROM exams e LEFT JOIN exam_types et ON et.id = e.exam_type_id ORDER BY e.start_date ASC LIMIT 5
+    `).catch(() => [])
+    const student_performance = assignedDivIds.length > 0
+      ? await pgAll(`
+          SELECT st.label || '-' || d.name AS class_label,
+                 ROUND(AVG(em.marks_obtained::numeric / NULLIF(em.max_marks, 0) * 100), 1) AS avg_pct,
+                 COUNT(em.id)::int AS marks_count
+          FROM exam_marks em JOIN student_enrollments se ON se.student_id = em.student_id AND se.status = 'Active'
+          JOIN divisions d ON d.id = se.division_id JOIN standards st ON st.id = d.standard_id
+          WHERE se.division_id IN (${ph1}) GROUP BY se.division_id, st.label, d.name
+        `, assignedDivIds).catch(() => [])
+      : []
+    const parent_messages = await pgAll(`
+      SELECT m.id, m.body, m.created_at, u.full_name AS sender_name
+      FROM messages m JOIN users u ON u.id = m.sender_id
+      WHERE m.recipient_id = $1 OR m.sender_id = $2 ORDER BY m.id DESC LIMIT 5
+    `, [tid, tid]).catch(() => [])
+    const school_announcements = await pgAll('SELECT id, title, body, created_at FROM notices ORDER BY id DESC LIMIT 5').catch(() => [])
+    const my_staff_attendance = await pgGet('SELECT date, status, check_in_time, check_out_time FROM staff_attendance WHERE staff_user_id = $1 ORDER BY date DESC LIMIT 1', [tid]).catch(() => null)
+    const upcoming_events = await pgAll(`SELECT id, title, event_date, event_type FROM school_events WHERE COALESCE(status, 'Published') = 'Published' AND event_date::text >= $1 ORDER BY event_date ASC LIMIT 5`, [today]).catch(() => [])
+    const notifications = await pgAll(`SELECT id, notif_type, title, body, is_read, created_at FROM platform_notifications WHERE recipient_user_id = $1 ORDER BY id DESC LIMIT 6`, [tid]).catch(() => [])
+    const unmarkedCount = attendance_status.filter((a) => a.total > 0 && a.marked < a.total).length
+    const pendingLeavesCount = assignedDivIds.length > 0
+      ? Number((await pgGet(`SELECT COUNT(*) AS c FROM student_leaves sl JOIN student_enrollments se ON se.student_id = sl.student_id AND se.status = 'Active' WHERE se.division_id IN (${ph1}) AND sl.status = 'Pending'`, assignedDivIds).catch(() => null))?.c || 0)
+      : 0
+    return res.json({
+      today, today_name: todayName,
+      is_class_teacher: class_teacher_of.length > 0, is_subject_teacher: subject_assignments.length > 0,
+      kpis: {
+        assigned_classes: assignedDivIds.length, assigned_students: assigned_students_count,
+        assigned_subjects: distinctSubjects.length, pending_tasks: pending_hw_reviews.length + unmarkedCount + pendingLeavesCount,
+      },
+      class_teacher_of, subject_assignments, distinct_subjects: distinctSubjects,
+      todays_timetable, attendance_status, pending_hw_reviews, upcoming_exams,
+      student_performance, parent_messages, school_announcements, my_staff_attendance, upcoming_events, notifications,
+    })
+  }
   const activeYearId = db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
 
   const subject_assignments = db.prepare(`
