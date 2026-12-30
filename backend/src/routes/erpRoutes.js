@@ -4,7 +4,9 @@ import { db } from '../db.js'
 import { isPgConfigured, pgAll, pgGet } from '../pgDb.js'
 import {
   canAccessStudent,
+  canAccessStudentPg,
   getParentStudentIds,
+  getParentStudentIdsPg,
   getTeacherDivisionIds,
   logAudit,
   requireAuth,
@@ -562,11 +564,37 @@ router.post('/marks', requireRole('Admin', 'Teacher'), (req, res) => {
 })
 
 // Fees & Receipts (NO raw card details or payment credentials)
-router.get('/fee-categories', requireRole('Admin', 'Parent'), requireParentMode, (_req, res) => {
+router.get('/fee-categories', requireRole('Admin', 'Parent'), requireParentMode, async (_req, res) => {
+  if (isPgConfigured()) {
+    return res.json({ categories: await pgAll('SELECT * FROM fee_categories ORDER BY name') })
+  }
   return res.json({ categories: db.prepare('SELECT * FROM fee_categories ORDER BY name').all() })
 })
 
-router.get('/fees', requireParentMode, (req, res) => {
+router.get('/fees', requireParentMode, async (req, res) => {
+  if (isPgConfigured()) {
+    if (req.user.role === 'Admin') {
+      const rows = await pgAll(`
+        SELECT f.*, fc.name AS category_name, s.full_name AS student_name, s.reg_no
+        FROM fee_invoices f JOIN fee_categories fc ON fc.id = f.fee_category_id JOIN students s ON s.id = f.student_id
+        ORDER BY f.due_date DESC, f.id DESC
+      `)
+      return res.json({ fees: rows })
+    }
+    if (req.user.role === 'Parent') {
+      const ids = await getParentStudentIdsPg(req.user.id)
+      const sid = Number(req.query.student_id) || ids[0]
+      if (!sid || !(await canAccessStudentPg(req.user, sid))) return res.json({ fees: [] })
+      const rows = await pgAll(
+        `SELECT f.*, fc.name AS category_name, s.full_name AS student_name, s.reg_no
+         FROM fee_invoices f JOIN fee_categories fc ON fc.id = f.fee_category_id JOIN students s ON s.id = f.student_id
+         WHERE f.student_id = $1 ORDER BY f.due_date DESC, f.id DESC`,
+        [sid]
+      )
+      return res.json({ fees: rows })
+    }
+    return res.status(403).json({ error: 'Forbidden' })
+  }
   try { db.exec("ALTER TABLE fee_invoices ADD COLUMN payment_mode TEXT DEFAULT 'Cash'") } catch {}
   if (req.user.role === 'Admin') {
     const rows = db.prepare(`
@@ -589,7 +617,7 @@ router.get('/fees', requireParentMode, (req, res) => {
   return res.status(403).json({ error: 'Forbidden' })
 })
 
-router.post('/fees', requireRole('Admin'), requireAdminModule('fees', 'add'), (req, res) => {
+router.post('/fees', requireRole('Admin'), requireAdminModule('fees', 'add'), async (req, res) => {
   const { student_id, fee_category_id, title, amount, concession = 0, due_date } = req.body || {}
   const sid = Number(student_id)
   const catId = Number(fee_category_id)
@@ -600,6 +628,17 @@ router.post('/fees', requireRole('Admin'), requireAdminModule('fees', 'add'), (r
   if (!Number.isInteger(sid) || !Number.isInteger(catId) || !cleanTitle || !Number.isFinite(amt) || amt <= 0 || !Number.isFinite(conc) || conc < 0 || conc > amt || !/^\d{4}-\d{2}-\d{2}$/.test(due)) {
     return res.status(400).json({ error: 'Provide a valid student, category, title, positive amount, concession, and due date.' })
   }
+  if (isPgConfigured()) {
+    const ay = await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1')
+    const ayId = ay?.id || 1
+    const row = await pgGet(
+      `INSERT INTO fee_invoices (student_id, academic_year_id, fee_category_id, title, amount, concession, due_date, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'Pending') RETURNING id`,
+      [sid, ayId, catId, cleanTitle, amt, conc, due]
+    )
+    logAudit(req.user.id, 'FEE_INVOICE_CREATE', 'fee_invoices', row?.id, `${cleanTitle} (₹${amt - conc})`)
+    return res.status(201).json({ ok: true, id: Number(row?.id) })
+  }
   const ayId = db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
   const r = db.prepare(`
     INSERT INTO fee_invoices (student_id, academic_year_id, fee_category_id, title, amount, concession, due_date, status)
@@ -609,23 +648,53 @@ router.post('/fees', requireRole('Admin'), requireAdminModule('fees', 'add'), (r
   return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
 })
 
-router.post('/fees/:id/pay', requireRole('Admin', 'Parent'), requireParentMode, (req, res) => {
-  try { db.exec("ALTER TABLE fee_invoices ADD COLUMN payment_mode TEXT DEFAULT 'Cash'") } catch {}
+router.post('/fees/:id/pay', requireRole('Admin', 'Parent'), requireParentMode, async (req, res) => {
   const id = Number(req.params.id)
+  const allowedModes = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Online']
+  const mode = allowedModes.includes(req.body?.payment_mode) ? req.body.payment_mode : 'UPI'
+  if (isPgConfigured()) {
+    const inv = await pgGet('SELECT * FROM fee_invoices WHERE id = $1', [id])
+    if (!inv) return res.status(404).json({ error: 'Invoice not found.' })
+    if (!(await canAccessStudentPg(req.user, inv.student_id))) return res.status(403).json({ error: 'Forbidden' })
+    const receiptNo = inv.receipt_no || `REC-${new Date().getFullYear()}-${String(id).padStart(4, '0')}`
+    await pgGet(
+      "UPDATE fee_invoices SET status = 'Paid', receipt_no = $1, payment_mode = $2, paid_at = CURRENT_DATE::TEXT WHERE id = $3 RETURNING id",
+      [receiptNo, mode, id]
+    )
+    logAudit(req.user.id, 'FEE_PAID', 'fee_invoices', id, `receipt=${receiptNo} mode=${mode}`)
+    return res.json({ ok: true, receipt_no: receiptNo, payment_mode: mode })
+  }
+  try { db.exec("ALTER TABLE fee_invoices ADD COLUMN payment_mode TEXT DEFAULT 'Cash'") } catch {}
   const inv = db.prepare('SELECT * FROM fee_invoices WHERE id = ?').get(id)
   if (!inv) return res.status(404).json({ error: 'Invoice not found.' })
   if (!canAccessStudent(req.user, inv.student_id)) return res.status(403).json({ error: 'Forbidden' })
-  const allowedModes = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Online']
-  const mode = allowedModes.includes(req.body?.payment_mode) ? req.body.payment_mode : 'UPI'
   const receiptNo = inv.receipt_no || `REC-${new Date().getFullYear()}-${String(id).padStart(4, '0')}`
   db.prepare("UPDATE fee_invoices SET status = 'Paid', receipt_no = ?, payment_mode = ?, paid_at = date('now') WHERE id = ?").run(receiptNo, mode, id)
   logAudit(req.user.id, 'FEE_PAID', 'fee_invoices', id, `receipt=${receiptNo} mode=${mode}`)
   return res.json({ ok: true, receipt_no: receiptNo, payment_mode: mode })
 })
 
-router.get('/fees/:id/receipt', requireRole('Admin', 'Parent'), requireParentMode, (req, res) => {
-  try { db.exec("ALTER TABLE fee_invoices ADD COLUMN payment_mode TEXT DEFAULT 'Cash'") } catch {}
+router.get('/fees/:id/receipt', requireRole('Admin', 'Parent'), requireParentMode, async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    const inv = await pgGet(
+      `SELECT f.*, fc.name AS category_name, s.full_name AS student_name, s.reg_no,
+              COALESCE(st.label || '-' || d.name, '—') AS class_label
+       FROM fee_invoices f
+       JOIN fee_categories fc ON fc.id = f.fee_category_id
+       JOIN students s ON s.id = f.student_id
+       LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+       LEFT JOIN divisions d ON d.id = se.division_id
+       LEFT JOIN standards st ON st.id = d.standard_id
+       WHERE f.id = $1`,
+      [id]
+    )
+    if (!inv) return res.status(404).json({ error: 'Invoice not found.' })
+    if (!(await canAccessStudentPg(req.user, inv.student_id))) return res.status(403).json({ error: 'Forbidden' })
+    const school = await pgGet("SELECT value FROM school_settings WHERE key = 'school_name'")
+    return res.json({ school_name: school?.value || 'School ERP', receipt: { ...inv, net_amount: Number(inv.amount) - Number(inv.concession || 0) } })
+  }
+  try { db.exec("ALTER TABLE fee_invoices ADD COLUMN payment_mode TEXT DEFAULT 'Cash'") } catch {}
   const inv = db.prepare(`
     SELECT f.*, fc.name AS category_name, s.full_name AS student_name, s.reg_no,
            COALESCE(st.label || '-' || d.name, '—') AS class_label
@@ -644,7 +713,20 @@ router.get('/fees/:id/receipt', requireRole('Admin', 'Parent'), requireParentMod
 })
 
 // Staff & Notices & Messages & Digital School Diary
-router.get('/staff', requireRole('Admin'), requireAdminModule('teachers', 'view'), (_req, res) => {
+router.get('/staff', requireRole('Admin'), requireAdminModule('teachers', 'view'), async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT u.id, u.email, u.full_name, u.phone, r.name AS role_name,
+             COALESCE(dg.name, '') AS designation, sp.qualification, sp.joining_date, sp.monthly_salary
+      FROM users u
+      JOIN roles r ON r.id = u.role_id
+      LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+      LEFT JOIN designations dg ON dg.id = sp.designation_id
+      WHERE r.name IN ('Admin', 'Teacher')
+      ORDER BY u.full_name
+    `)
+    return res.json({ staff: rows })
+  }
   const rows = db.prepare(`
     SELECT u.id, u.email, u.full_name, u.phone, r.name AS role_name, sp.designation, sp.qualification, sp.joining_date, sp.monthly_salary
     FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN staff_profiles sp ON sp.user_id = u.id
@@ -781,7 +863,21 @@ router.post('/messages', async (req, res) => {
 })
 
 // Digital School Diary (Unified daily view for selected child)
-router.get('/diary', (req, res) => {
+router.get('/diary', async (req, res) => {
+  if (isPgConfigured()) {
+    const ids = await getParentStudentIdsPg(req.user.id)
+    const sid = Number(req.query.student_id) || ids[0]
+    if (!sid || !(await canAccessStudentPg(req.user, sid))) return res.status(403).json({ error: 'Select a valid linked student.' })
+    const divRow = await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [sid])
+    const divId = divRow?.division_id
+    return res.json({
+      attendance: await pgAll('SELECT a.date, s.name AS status FROM attendance a JOIN attendance_statuses s ON s.id = a.status_id WHERE a.student_id = $1 ORDER BY a.date DESC LIMIT 5', [sid]),
+      homework: divId ? await pgAll('SELECT h.title, h.due_date, sub.name AS subject_name FROM homework h JOIN subjects sub ON sub.id = h.subject_id WHERE h.division_id = $1 ORDER BY h.due_date DESC LIMIT 5', [divId]) : [],
+      notices: await pgAll('SELECT title, body, created_at FROM notices WHERE is_published = TRUE ORDER BY created_at DESC LIMIT 3'),
+      events: await pgAll('SELECT title, event_type, event_date FROM school_events ORDER BY event_date ASC LIMIT 5'),
+      remarks: await pgAll('SELECT tr.remark_date, tr.remark, u.full_name AS teacher_name FROM teacher_remarks tr JOIN users u ON u.id = tr.teacher_user_id WHERE tr.student_id = $1 ORDER BY tr.remark_date DESC LIMIT 5', [sid]),
+    })
+  }
   const sid = Number(req.query.student_id) || getParentStudentIds(req.user.id)[0]
   if (!sid || !canAccessStudent(req.user, sid)) return res.status(403).json({ error: 'Select a valid linked student.' })
   const divId = db.prepare("SELECT division_id FROM student_enrollments WHERE student_id = ? AND status = 'Active'").get(sid)?.division_id
@@ -794,7 +890,15 @@ router.get('/diary', (req, res) => {
   })
 })
 
-router.get('/admissions', requireRole('Admin'), (_req, res) => {
+router.get('/admissions', requireRole('Admin'), async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT a.*, st.label AS standard_label, m.name AS medium_name
+      FROM admissions a JOIN standards st ON st.id = a.target_standard_id JOIN mediums m ON m.id = a.medium_id
+      ORDER BY a.created_at DESC
+    `)
+    return res.json({ admissions: rows })
+  }
   const rows = db.prepare(`
     SELECT a.*, st.label AS standard_label, m.name AS medium_name
     FROM admissions a JOIN standards st ON st.id = a.target_standard_id JOIN mediums m ON m.id = a.medium_id
@@ -803,8 +907,20 @@ router.get('/admissions', requireRole('Admin'), (_req, res) => {
   return res.json({ admissions: rows })
 })
 
-router.post('/admissions', (req, res) => {
+router.post('/admissions', async (req, res) => {
   const { applicant_name, guardian_name, guardian_email, target_standard, medium_id, notes } = req.body || {}
+  if (isPgConfigured()) {
+    const std = await pgGet('SELECT id FROM standards WHERE std_number = $1', [Number(target_standard || 1)])
+    if (!applicant_name || !guardian_name || !String(guardian_email || '').includes('@') || !std) {
+      return res.status(400).json({ error: 'All admission fields are required.' })
+    }
+    const medRow = Number(medium_id) ? { id: Number(medium_id) } : await pgGet('SELECT id FROM mediums LIMIT 1')
+    const row = await pgGet(
+      'INSERT INTO admissions (applicant_name, guardian_name, guardian_email, target_standard_id, medium_id, notes) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
+      [String(applicant_name).trim(), String(guardian_name).trim(), String(guardian_email).trim().toLowerCase(), std.id, medRow.id, String(notes || '').slice(0, 500)]
+    )
+    return res.status(201).json({ id: row?.id })
+  }
   const std = db.prepare('SELECT id FROM standards WHERE std_number = ?').get(Number(target_standard || 1))
   if (!applicant_name || !guardian_name || !String(guardian_email || '').includes('@') || !std) {
     return res.status(400).json({ error: 'All admission fields are required.' })
@@ -814,16 +930,29 @@ router.post('/admissions', (req, res) => {
   return res.status(201).json({ id: r.lastInsertRowid })
 })
 
-router.patch('/admissions/:id', requireRole('Admin'), (req, res) => {
+router.patch('/admissions/:id', requireRole('Admin'), async (req, res) => {
   const status = String(req.body?.status || '')
   if (!['Submitted', 'Under Review', 'Approved', 'Rejected'].includes(status)) return res.status(400).json({ error: 'Invalid status.' })
+  if (isPgConfigured()) {
+    await pgGet('UPDATE admissions SET status = $1 WHERE id = $2 RETURNING id', [status, Number(req.params.id)])
+    logAudit(req.user.id, 'ADMISSION_STATUS', 'admissions', Number(req.params.id), status)
+    return res.json({ ok: true })
+  }
   db.prepare('UPDATE admissions SET status = ? WHERE id = ?').run(status, Number(req.params.id))
   logAudit(req.user.id, 'ADMISSION_STATUS', 'admissions', Number(req.params.id), status)
   return res.json({ ok: true })
 })
 
 // Audit Logs (Admin only)
-router.get('/audit-logs', requireRole('Admin'), requireAdminModule('settings', 'view'), (_req, res) => {
+router.get('/audit-logs', requireRole('Admin'), requireAdminModule('settings', 'view'), async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT a.*, u.full_name AS actor_name, u.email AS actor_email
+      FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
+      ORDER BY a.created_at DESC LIMIT 100
+    `)
+    return res.json({ logs: rows })
+  }
   const rows = db.prepare(`
     SELECT a.*, u.full_name AS actor_name, u.email AS actor_email
     FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id
