@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { Router } from 'express'
 import { db } from '../db.js'
-import { isPgConfigured, pgGet } from '../pgDb.js'
+import { isPgConfigured, pgAll, pgGet } from '../pgDb.js'
 import { logAudit, requireAuth, requireRole, hashPassword } from '../auth.js'
 import {
   ADMIN_SECTIONS,
@@ -210,8 +210,40 @@ router.put('/sub-admins/:id/permissions', (req, res) => {
 })
 
 // List all users (including Root Admin + Sub Admins with profile fields, permissions & sections)
-router.get('/users', (req, res) => {
+router.get('/users', async (req, res) => {
   const includeArchived = req.query.include_archived === 'true'
+  if (isPgConfigured()) {
+    const wherePg = includeArchived ? '' : "WHERE COALESCE(u.account_status, 'Active') != 'Archived'"
+    const rows = await pgAll(`
+      SELECT u.id, u.email, u.username, u.full_name, u.phone,
+             COALESCE(d.name, '') AS department,
+             COALESCE(dg.name, '') AS designation,
+             COALESCE(u.employee_id, '') AS employee_id,
+             '' AS profile_photo_url,
+             u.account_status,
+             '' AS suspension_reason,
+             NULL AS suspended_at,
+             NULL AS archived_at,
+             u.is_active, u.is_root_admin,
+             r.name AS role_name, u.created_at
+      FROM users u
+      JOIN roles r ON r.id = u.role_id
+      LEFT JOIN departments d ON d.id = u.department_id
+      LEFT JOIN designations dg ON dg.id = u.designation_id
+      ${wherePg}
+      ORDER BY u.is_root_admin DESC, r.name, u.full_name
+    `)
+    const users = rows.map((u) => ({
+      ...u,
+      id: Number(u.id),
+      is_active: u.is_active === true || u.is_active === 1,
+      is_root_admin: u.is_root_admin === true || u.is_root_admin === 1,
+      permissions: [],
+      allowed_sections: [],
+      pending_invite_expires_at: null,
+    }))
+    return res.json({ users })
+  }
   const whereClause = includeArchived ? '' : "WHERE COALESCE(u.account_status, 'Active') != 'Archived'"
   const users = db.prepare(`
     SELECT u.id, u.email, u.username, u.full_name, u.phone,
