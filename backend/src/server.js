@@ -17,12 +17,7 @@ import {
   requestSanitizerMiddleware,
   securityHeadersMiddleware,
 } from './securityMiddleware.js'
-import { initDb } from './db.js'
-import { initAcademyPlus } from './academyPlusDb.js'
-import { initExtras } from './extrasDb.js'
-import { initBuildPlan } from './buildPlanDb.js'
-import { initTelegramReminders, startTelegramScheduler } from './telegramBot.js'
-import { initRootAdmin } from './rootAdmin.js'
+import { startTelegramScheduler } from './telegramBot.js'
 import authRoutes from './routes/authRoutes.js'
 import erpRoutes from './routes/erpRoutes.js'
 import learningRoutes from './routes/learningRoutes.js'
@@ -33,43 +28,24 @@ import aiSuiteRoutes from './routes/aiSuiteRoutes.js'
 import buildPlanRoutes from './routes/buildPlanRoutes.js'
 import teacherTimetableRoutes from './routes/teacherTimetableRoutes.js'
 import rootAdminRoutes from './routes/rootAdminRoutes.js'
-import staffRoutes, { initStaffModule } from './routes/staffRoutes.js'
-import timetableRoutes, { initTimetableModule } from './routes/timetableRoutes.js'
-import calendarPlatformRoutes, { initCalendarPlatform } from './routes/calendarPlatformRoutes.js'
-import { initNormalizationLayer } from './normalizeDb.js'
-import attendanceMgmtRoutes, { initAttendanceMgmt } from './routes/attendanceMgmtRoutes.js'
-import studentMgmtRoutes, { initStudentMgmt } from './routes/studentMgmtRoutes.js'
-import teacherAssignmentRoutes, { initTeacherAssignments } from './routes/teacherAssignmentRoutes.js'
-import teacherPortalRoutes, { initTeacherPortal } from './routes/teacherPortalRoutes.js'
-import quizMgmtRoutes, { initQuizMgmt } from './routes/quizMgmtRoutes.js'
-import websiteRoutes, { initWebsiteModule } from './routes/websiteRoutes.js'
-import toppersRoutes, { initToppersModule } from './routes/toppersRoutes.js'
-import examMgmtRoutes, { initExamMgmt } from './routes/examMgmtRoutes.js'
-import parentRoutes, { initParentModule } from './routes/parentRoutes.js'
-import securityRoutes, { initSecurityModule } from './routes/securityRoutes.js'
+import staffRoutes from './routes/staffRoutes.js'
+import timetableRoutes from './routes/timetableRoutes.js'
+import calendarPlatformRoutes from './routes/calendarPlatformRoutes.js'
+import attendanceMgmtRoutes from './routes/attendanceMgmtRoutes.js'
+import studentMgmtRoutes from './routes/studentMgmtRoutes.js'
+import teacherAssignmentRoutes from './routes/teacherAssignmentRoutes.js'
+import teacherPortalRoutes from './routes/teacherPortalRoutes.js'
+import quizMgmtRoutes from './routes/quizMgmtRoutes.js'
+import websiteRoutes from './routes/websiteRoutes.js'
+import toppersRoutes from './routes/toppersRoutes.js'
+import examMgmtRoutes from './routes/examMgmtRoutes.js'
+import parentRoutes from './routes/parentRoutes.js'
+import securityRoutes from './routes/securityRoutes.js'
 import { checkPgHealth, ensurePgBootstrap, isPgConfigured } from './pgDb.js'
 
 if (!isPgConfigured()) {
-  initDb()
-  initRootAdmin()
-  initExtras()
-  initStaffModule()
-  initTimetableModule()
-  initCalendarPlatform()
-  initAttendanceMgmt()
-  initStudentMgmt()
-  initTeacherAssignments()
-  initTeacherPortal()
-  initQuizMgmt()
-  initWebsiteModule()
-  initToppersModule()
-  initExamMgmt()
-  initParentModule()
-  initSecurityModule()
-  initAcademyPlus()
-  initBuildPlan()
-  initTelegramReminders()
-  initNormalizationLayer()
+  console.error('[FATAL] DATABASE_URL is required. SQLite fallback has been disabled — configure PostgreSQL (Neon/Supabase) and restart.')
+  process.exit(1)
 }
 startTelegramScheduler()
 
