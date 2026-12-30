@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { logAudit, requireAuth, requireRole } from '../auth.js'
 import { sanitizeSafeUrl } from '../securityMiddleware.js'
 
@@ -65,56 +66,82 @@ function getSettings() {
   return out
 }
 
+async function getSettingsPg() {
+  const rows = await pgAll('SELECT key, value FROM topper_settings').catch(() => [])
+  const out = {}
+  for (const r of rows) out[r.key] = r.value
+  return out
+}
+
 const router = Router()
 
 // ========== PUBLIC WEBSITE ENDPOINT (STRICTLY GATED!) ==========
-router.get('/public', (req, res) => {
-  const settings = getSettings()
+router.get('/public', async (req, res) => {
+  const settings = isPgConfigured() ? await getSettingsPg() : getSettings()
   if (settings.public_toppers_enabled !== 'true') {
     return res.json({ enabled: false, toppers: [], settings: {} })
   }
 
   const yearId = req.query.academic_year_id ? Number(req.query.academic_year_id) : null
   const category = String(req.query.category || '').trim()
-  const conds = [
-    "t.review_status = 'Approved'",
-    't.is_published_public = 1',
-    't.parent_consent = 1',
-  ]
-  const params = []
-  if (yearId) { conds.push('t.academic_year_id = ?'); params.push(yearId) }
-  if (category) { conds.push('t.category = ?'); params.push(category) }
-
   const showPct = settings.public_show_percentage === 'true'
   const showPhoto = settings.public_show_photo === 'true'
   const showClass = settings.public_show_class === 'true'
 
-  const rows = db.prepare(`
-    SELECT t.id, t.category, t.rank_no, t.percentage, t.description, t.photo_url,
-           t.show_in_public_banner,
-           s.full_name AS student_name,
-           st.label || '-' || d.name AS class_label,
-           ay.name AS academic_year,
-           e.name AS exam_name,
-           sub.name AS subject_name
-    FROM topper_records t
-    JOIN students s ON s.id = t.student_id
-    LEFT JOIN divisions d ON d.id = t.division_id
-    LEFT JOIN standards st ON st.id = d.standard_id
-    LEFT JOIN academic_years ay ON ay.id = t.academic_year_id
-    LEFT JOIN exams e ON e.id = t.exam_id
-    LEFT JOIN subjects sub ON sub.id = t.subject_id
-    WHERE ${conds.join(' AND ')}
-    ORDER BY t.rank_no ASC, t.percentage DESC
-  `).all(...params).map((r) => ({
+  let rawRows
+  if (isPgConfigured()) {
+    const conds = ["t.review_status = 'Approved'", 't.is_published_public = TRUE', 't.parent_consent = TRUE']
+    const params = []
+    if (yearId) { params.push(yearId); conds.push(`t.academic_year_id = $${params.length}`) }
+    if (category) { params.push(category); conds.push(`t.category = $${params.length}`) }
+    rawRows = await pgAll(
+      `SELECT t.id, t.category, t.rank_no, t.percentage, t.description, t.photo_url,
+              s.full_name AS student_name,
+              st.label || '-' || d.name AS class_label,
+              ay.name AS academic_year
+       FROM topper_records t
+       JOIN students s ON s.id = t.student_id
+       LEFT JOIN divisions d ON d.id = t.division_id
+       LEFT JOIN standards st ON st.id = d.standard_id
+       LEFT JOIN academic_years ay ON ay.id = t.academic_year_id
+       WHERE ${conds.join(' AND ')}
+       ORDER BY t.rank_no ASC, t.percentage DESC`,
+      params
+    ).catch(() => [])
+  } else {
+    const conds = ["t.review_status = 'Approved'", 't.is_published_public = 1', 't.parent_consent = 1']
+    const params = []
+    if (yearId) { conds.push('t.academic_year_id = ?'); params.push(yearId) }
+    if (category) { conds.push('t.category = ?'); params.push(category) }
+    rawRows = db.prepare(`
+      SELECT t.id, t.category, t.rank_no, t.percentage, t.description, t.photo_url,
+             t.show_in_public_banner,
+             s.full_name AS student_name,
+             st.label || '-' || d.name AS class_label,
+             ay.name AS academic_year,
+             e.name AS exam_name,
+             sub.name AS subject_name
+      FROM topper_records t
+      JOIN students s ON s.id = t.student_id
+      LEFT JOIN divisions d ON d.id = t.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN academic_years ay ON ay.id = t.academic_year_id
+      LEFT JOIN exams e ON e.id = t.exam_id
+      LEFT JOIN subjects sub ON sub.id = t.subject_id
+      WHERE ${conds.join(' AND ')}
+      ORDER BY t.rank_no ASC, t.percentage DESC
+    `).all(...params)
+  }
+
+  const rows = rawRows.map((r) => ({
     id: r.id,
     student_name: r.student_name,
     category: r.category,
     rank_no: r.rank_no,
     description: r.description,
     academic_year: r.academic_year,
-    exam_name: r.exam_name,
-    subject_name: r.subject_name,
+    exam_name: r.exam_name || null,
+    subject_name: r.subject_name || null,
     class_label: showClass ? r.class_label : null,
     percentage: showPct ? r.percentage : null,
     photo_url: showPhoto ? r.photo_url : '',
@@ -136,31 +163,45 @@ router.get('/public', (req, res) => {
 // ========== INTERNAL LOGGED-IN ENDPOINT (All Authorised Roles) ==========
 router.use(requireAuth)
 
-router.get('/internal', (req, res) => {
-  const settings = getSettings()
+router.get('/internal', async (req, res) => {
+  const settings = isPgConfigured() ? await getSettingsPg() : getSettings()
   if (req.user.role === 'Teacher' && settings.internal_visible_to_teachers !== 'true') {
     return res.json({ toppers: [], hidden: true })
   }
   if (req.user.role === 'Parent' && settings.internal_visible_to_parents !== 'true') {
     return res.json({ toppers: [], hidden: true })
   }
-  const rows = db.prepare(`
-    SELECT t.id, t.category, t.rank_no, t.percentage, t.total_marks, t.max_marks, t.description, t.photo_url,
-           s.full_name AS student_name,
-           st.label || '-' || d.name AS class_label,
-           ay.name AS academic_year,
-           e.name AS exam_name,
-           sub.name AS subject_name
-    FROM topper_records t
-    JOIN students s ON s.id = t.student_id
-    LEFT JOIN divisions d ON d.id = t.division_id
-    LEFT JOIN standards st ON st.id = d.standard_id
-    LEFT JOIN academic_years ay ON ay.id = t.academic_year_id
-    LEFT JOIN exams e ON e.id = t.exam_id
-    LEFT JOIN subjects sub ON sub.id = t.subject_id
-    WHERE t.review_status = 'Approved'
-    ORDER BY t.rank_no ASC, t.percentage DESC
-  `).all()
+  const rows = isPgConfigured()
+    ? await pgAll(`
+        SELECT t.id, t.category, t.rank_no, t.percentage, t.description, t.photo_url,
+               s.full_name AS student_name,
+               st.label || '-' || d.name AS class_label,
+               ay.name AS academic_year
+        FROM topper_records t
+        JOIN students s ON s.id = t.student_id
+        LEFT JOIN divisions d ON d.id = t.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        LEFT JOIN academic_years ay ON ay.id = t.academic_year_id
+        WHERE t.review_status = 'Approved'
+        ORDER BY t.rank_no ASC, t.percentage DESC
+      `).catch(() => [])
+    : db.prepare(`
+        SELECT t.id, t.category, t.rank_no, t.percentage, t.total_marks, t.max_marks, t.description, t.photo_url,
+               s.full_name AS student_name,
+               st.label || '-' || d.name AS class_label,
+               ay.name AS academic_year,
+               e.name AS exam_name,
+               sub.name AS subject_name
+        FROM topper_records t
+        JOIN students s ON s.id = t.student_id
+        LEFT JOIN divisions d ON d.id = t.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        LEFT JOIN academic_years ay ON ay.id = t.academic_year_id
+        LEFT JOIN exams e ON e.id = t.exam_id
+        LEFT JOIN subjects sub ON sub.id = t.subject_id
+        WHERE t.review_status = 'Approved'
+        ORDER BY t.rank_no ASC, t.percentage DESC
+      `).all()
   return res.json({ toppers: rows, hidden: false })
 })
 
@@ -368,11 +409,22 @@ router.patch('/admin/:id', (req, res) => {
 })
 
 // Settings (Root Admin ONLY!)
-router.put('/admin/settings', (req, res) => {
+router.put('/admin/settings', async (req, res) => {
   if (!req.user.is_root_admin) {
     return res.status(403).json({ error: 'Only Root Admin can change public publication settings.' })
   }
   const input = req.body?.settings || req.body || {}
+  if (isPgConfigured()) {
+    for (const [k, v] of Object.entries(input)) {
+      await pgQuery(
+        `INSERT INTO topper_settings (key, value, updated_at) VALUES ($1, $2, NOW()::TEXT)
+         ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()::TEXT`,
+        [String(k).slice(0, 60), String(v).slice(0, 120)]
+      )
+    }
+    logAudit(req.user.id, 'TOPPERS_SETTINGS_UPDATE', 'topper_settings', null, JSON.stringify(input))
+    return res.json({ ok: true, settings: await getSettingsPg() })
+  }
   const upsert = db.prepare(`
     INSERT INTO topper_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
