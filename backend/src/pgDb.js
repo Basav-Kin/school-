@@ -123,6 +123,42 @@ export async function ensurePgBootstrap() {
     `)
     await pgQuery('CREATE INDEX IF NOT EXISTS idx_pg_messages_sender ON messages(sender_id, created_at DESC)')
     await pgQuery('CREATE INDEX IF NOT EXISTS idx_pg_messages_recipient ON messages(recipient_id, created_at DESC)')
+    // Ensure 2FA & password reset tables exist in PostgreSQL
+    await pgQuery(`
+      CREATE TABLE IF NOT EXISTS user_mfa (
+        user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+        totp_secret TEXT,
+        is_enabled BOOLEAN NOT NULL DEFAULT FALSE,
+        recovery_codes_json TEXT NOT NULL DEFAULT '[]',
+        enabled_at TIMESTAMPTZ,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await pgQuery(`
+      CREATE TABLE IF NOT EXISTS login_2fa_challenges (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        challenge_token_hash TEXT UNIQUE NOT NULL,
+        otp_hash TEXT NOT NULL,
+        expires_at TIMESTAMPTZ NOT NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await pgQuery(`
+      CREATE TABLE IF NOT EXISTS password_reset_requests (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        identifier TEXT NOT NULL,
+        note TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'Pending',
+        token_hash TEXT,
+        expires_at TIMESTAMPTZ,
+        issued_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        used_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
     const rootEmail = String(process.env.ROOT_ADMIN_EMAIL || 'root@school.local').trim().toLowerCase()
     const existing = await pgGet(
       "SELECT id FROM users WHERE LOWER(email) = $1 OR LOWER(COALESCE(username, '')) = 'rootadmin' OR is_root_admin = TRUE LIMIT 1",

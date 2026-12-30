@@ -315,6 +315,14 @@ export function canAccessStudent(user, studentId) {
 }
 
 export function logAudit(userId, action, entityType, entityId = null, details = '') {
+  if (isPgConfigured()) {
+    pgQuery(
+      `INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [userId ? Number(userId) : null, action, entityType, entityId ? Number(entityId) : null, String(details).slice(0, 500)]
+    ).catch(() => {})
+    return
+  }
   try {
     db.prepare(`
       INSERT INTO audit_logs (user_id, action, entity_type, entity_id, details)
@@ -322,5 +330,74 @@ export function logAudit(userId, action, entityType, entityId = null, details = 
     `).run(userId || null, action, entityType, entityId, String(details).slice(0, 500))
   } catch {
     // Audit logging must not crash user requests
+  }
+}
+
+// Async PostgreSQL ownership & permission helpers (used by migrated PG routes)
+export async function getParentStudentIdsPg(parentUserId) {
+  const rows = await pgQuery(
+    'SELECT student_id FROM parent_students WHERE parent_user_id = $1',
+    [Number(parentUserId)]
+  )
+  return rows.rows.map((r) => Number(r.student_id))
+}
+
+export async function getTeacherDivisionIdsPg(teacherUserId) {
+  const rows = await pgQuery(
+    'SELECT DISTINCT division_id FROM teacher_assignments WHERE teacher_user_id = $1 AND COALESCE(is_active, TRUE) = TRUE',
+    [Number(teacherUserId)]
+  )
+  return rows.rows.map((r) => Number(r.division_id))
+}
+
+export async function canAccessStudentPg(user, studentId) {
+  if (!user) return false
+  if (user.role === 'Admin') return true
+  if (user.role === 'Parent') {
+    if (user.session_mode === 'child' && user.locked_child_id && Number(user.locked_child_id) !== Number(studentId)) {
+      return false
+    }
+    const row = await pgGet(
+      'SELECT 1 FROM parent_students WHERE parent_user_id = $1 AND student_id = $2',
+      [Number(user.id), Number(studentId)]
+    )
+    return Boolean(row)
+  }
+  if (user.role === 'Teacher') {
+    const row = await pgGet(
+      `SELECT 1
+       FROM student_enrollments se
+       JOIN teacher_assignments ta ON ta.division_id = se.division_id
+       WHERE se.student_id = $1 AND se.status = 'Active'
+         AND ta.teacher_user_id = $2 AND COALESCE(ta.is_active, TRUE) = TRUE
+       LIMIT 1`,
+      [Number(studentId), Number(user.id)]
+    )
+    return Boolean(row)
+  }
+  return false
+}
+
+export async function hasModulePermissionPg(user, moduleName, action = 'view') {
+  if (!user) return false
+  if (user.is_root_admin === true) return true
+  if (user.role !== 'Admin') return false
+  const colMap = {
+    view: 'can_view',
+    add: 'can_add',
+    edit: 'can_edit',
+    delete: 'can_delete',
+    approve: 'can_approve',
+  }
+  const col = colMap[action]
+  if (!col) return false
+  try {
+    const row = await pgGet(
+      `SELECT ${col} AS allowed FROM sub_admin_module_permissions WHERE user_id = $1 AND LOWER(module_name) = LOWER($2) LIMIT 1`,
+      [Number(user.id), moduleName]
+    )
+    return Boolean(row && (row.allowed === true || row.allowed === 1))
+  } catch {
+    return false
   }
 }

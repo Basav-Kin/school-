@@ -24,6 +24,7 @@ import {
 
 import { getParentSecurityState } from './parentRoutes.js'
 import { isUserTotpEnabled, verifyUserMfaOrRecoveryCode } from './securityRoutes.js'
+import { verifyTotp } from '../totp.js'
 
 const router = Router()
 
@@ -233,6 +234,32 @@ router.post('/login', async (req, res) => {
         logAudit(null, 'LOGIN_FAILED_PG', 'auth', null, `identifier=${identifier}`)
         return res.status(401).json({ error: 'Invalid credentials or account not yet activated.' })
       }
+      // Upgrade legacy password hashes on login
+      if (needsRehash(raw.password_hash)) {
+        pgQuery('UPDATE users SET password_hash = $1 WHERE id = $2', [hashPassword(password), raw.id]).catch(() => {})
+      }
+      // Enforce TOTP 2FA in PostgreSQL mode if enabled for this user
+      const mfaRow = await pgGet(
+        'SELECT is_enabled, totp_secret FROM user_mfa WHERE user_id = $1',
+        [Number(raw.id)]
+      ).catch(() => null)
+      if (mfaRow && (mfaRow.is_enabled === true || mfaRow.is_enabled === 1) && mfaRow.totp_secret) {
+        const challengeToken = crypto.randomBytes(24).toString('base64url')
+        const expiresAt = new Date(Date.now() + 5 * 60 * 1000).toISOString()
+        await pgQuery(
+          `INSERT INTO login_2fa_challenges (user_id, challenge_token_hash, otp_hash, expires_at)
+           VALUES ($1, $2, 'TOTP_REQUIRED', $3)`,
+          [Number(raw.id), hashInviteToken(challengeToken), expiresAt]
+        )
+        logAudit(raw.id, 'LOGIN_2FA_TOTP_CHALLENGE_PG', 'auth', raw.id, `role=${raw.role_name}`)
+        return res.json({
+          requires_2fa: true,
+          method: 'totp',
+          challenge_token: challengeToken,
+          expires_at: expiresAt,
+          message: 'Enter the 6-digit code from your Authenticator app (or an 8-character backup recovery code).',
+        })
+      }
       const { token, jti, ttl } = signSessionToken(raw)
       recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
       setSessionCookie(res, token, ttl)
@@ -313,11 +340,67 @@ router.post('/login', async (req, res) => {
 })
 
 // Complete 2FA sign-in verification (TOTP Authenticator App, Backup Recovery Code, or fallback OTP)
-router.post('/login/verify-2fa', (req, res) => {
+router.post('/login/verify-2fa', async (req, res) => {
   const challengeToken = String(req.body?.challenge_token || '').trim()
   const code = String(req.body?.code || '').trim()
   if (!challengeToken || code.length < 6) {
     return res.status(400).json({ error: 'Valid challenge token and verification code are required.' })
+  }
+
+  if (isPgConfigured()) {
+    const ch = await pgGet(
+      `SELECT * FROM login_2fa_challenges
+       WHERE challenge_token_hash = $1 AND used_at IS NULL`,
+      [hashInviteToken(challengeToken)]
+    )
+    if (!ch) return res.status(401).json({ error: 'Invalid or already used 2FA challenge.' })
+    if (new Date(ch.expires_at).getTime() < Date.now()) {
+      return res.status(401).json({ error: 'Verification challenge expired. Please sign in again.' })
+    }
+    let method = 'otp'
+    if (ch.otp_hash === 'TOTP_REQUIRED') {
+      const mfa = await pgGet(
+        'SELECT totp_secret, is_enabled, recovery_codes_json FROM user_mfa WHERE user_id = $1',
+        [Number(ch.user_id)]
+      )
+      if (!mfa || !mfa.is_enabled || !mfa.totp_secret) {
+        return res.status(401).json({ error: '2FA is not active for this account.' })
+      }
+      if (verifyTotp(mfa.totp_secret, code)) {
+        method = 'totp'
+      } else {
+        const cleanCode = code.replace(/[^A-Za-z0-9]/g, '').toUpperCase()
+        const codeHash = hashInviteToken(cleanCode)
+        let list = []
+        try { list = JSON.parse(mfa.recovery_codes_json || '[]') } catch { list = [] }
+        const idx = list.indexOf(codeHash)
+        if (idx === -1) {
+          logAudit(ch.user_id, 'LOGIN_2FA_FAILED_PG', 'auth', ch.user_id, 'Invalid TOTP or backup code')
+          return res.status(401).json({ error: 'Incorrect Authenticator code or backup recovery code.' })
+        }
+        list.splice(idx, 1)
+        await pgQuery(
+          'UPDATE user_mfa SET recovery_codes_json = $1, updated_at = NOW() WHERE user_id = $2',
+          [JSON.stringify(list), Number(ch.user_id)]
+        )
+        method = 'recovery_code'
+      }
+    } else if (ch.otp_hash !== hashInviteToken(code)) {
+      logAudit(ch.user_id, 'LOGIN_2FA_FAILED_PG', 'auth', ch.user_id, 'Invalid OTP')
+      return res.status(401).json({ error: 'Incorrect 6-digit verification code.' })
+    }
+    await pgQuery('UPDATE login_2fa_challenges SET used_at = NOW() WHERE id = $1', [ch.id])
+    const raw = await pgGet(
+      'SELECT u.*, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 AND u.is_active = TRUE',
+      [Number(ch.user_id)]
+    )
+    if (!raw) return res.status(401).json({ error: 'Account disabled.' })
+    const { token, jti, ttl } = signSessionToken(raw)
+    recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+    setSessionCookie(res, token, ttl)
+    logAudit(raw.id, 'LOGIN_OK_PG', 'auth', raw.id, `role=${raw.role_name} 2fa=${method}`)
+    const user = await getUserWithContextPg(raw.id)
+    return res.json({ data_source: 'supabase', user })
   }
 
   const ch = db.prepare(`
