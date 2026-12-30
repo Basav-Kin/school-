@@ -35,18 +35,35 @@ function requireRootAdmin(req, res, next) {
 
 router.use(requireRootAdmin)
 
+async function listRoleTemplatesPg() {
+  const templates = await pgAll('SELECT id, name, department, description, created_at FROM sub_admin_role_templates ORDER BY name').catch(() => [])
+  const out = []
+  for (const t of templates) {
+    const assignedUsers = await pgAll(`
+      SELECT id, full_name, email, account_status FROM users
+      WHERE role_template_id = $1 AND COALESCE(account_status, 'Active') != 'Archived' ORDER BY full_name
+    `, [t.id]).catch(() => [])
+    const permissions = (await pgAll('SELECT permission_key FROM sub_admin_role_template_permissions WHERE template_id = $1 ORDER BY permission_key', [t.id]).catch(() => [])).map((r) => r.permission_key)
+    const allowed_sections = (await pgAll('SELECT section_id FROM sub_admin_role_template_sections WHERE template_id = $1 ORDER BY section_id', [t.id]).catch(() => [])).map((r) => r.section_id)
+    out.push({ ...t, permissions, allowed_sections, assigned_count: assignedUsers.length, assigned_users: assignedUsers })
+  }
+  return out
+}
+
 // Metadata catalog of assignable permissions and dashboard sections
-router.get('/catalog', (_req, res) => {
+router.get('/catalog', async (_req, res) => {
+  const role_templates = isPgConfigured() ? await listRoleTemplatesPg() : listRoleTemplates()
   return res.json({
     permissions: SUB_ADMIN_PERMISSIONS,
     sections: ADMIN_SECTIONS,
-    role_templates: listRoleTemplates(),
+    role_templates,
   })
 })
 
 // Custom Department & Role Templates (editable, never hardcoded)
-router.get('/role-templates', (_req, res) => {
-  return res.json({ role_templates: listRoleTemplates() })
+router.get('/role-templates', async (_req, res) => {
+  const role_templates = isPgConfigured() ? await listRoleTemplatesPg() : listRoleTemplates()
+  return res.json({ role_templates })
 })
 
 router.post('/role-templates', (req, res) => {
@@ -161,7 +178,34 @@ router.post('/role-templates/:id/assign', (req, res) => {
 })
 
 // Module x Action Permission Matrix + Data Scopes (Standards, Divisions, Subjects, Special Flags)
-router.get('/scope-catalog', (_req, res) => {
+router.get('/scope-catalog', async (_req, res) => {
+  if (isPgConfigured()) {
+    const standards = await pgAll('SELECT id, std_number, label FROM standards ORDER BY std_number').catch(() => [])
+    const divisions = await pgAll(`
+      SELECT d.id, d.standard_id, d.name, st.std_number, st.label AS standard_label
+      FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name
+    `).catch(() => [])
+    const subjects = await pgAll('SELECT id, code, name FROM subjects ORDER BY name').catch(() => [])
+    const academicYears = await pgAll('SELECT id, name, start_date, end_date, is_active FROM academic_years ORDER BY start_date DESC').catch(() => [])
+    const deptSet = new Set([
+      'Administration', 'Academics', 'Admissions', 'Finance & Accounts', 'Human Resources',
+      'Examinations', 'Smart Learning', 'Content & Curriculum', 'Operations & Transport', 'Library', 'IT & Smart Learning',
+    ])
+    for (const r of await pgAll('SELECT DISTINCT department FROM sub_admin_role_templates').catch(() => [])) {
+      if (r.department) deptSet.add(r.department)
+    }
+    return res.json({
+      modules: [
+        { key: 'students', label: 'Students' }, { key: 'teachers', label: 'Teachers' },
+        { key: 'attendance', label: 'Attendance' }, { key: 'examinations', label: 'Examinations' },
+        { key: 'fees', label: 'Fees' }, { key: 'textbooks', label: 'Textbooks' },
+        { key: 'ai_teacher', label: 'AI Teacher' }, { key: 'gk_news', label: 'GK & News' },
+        { key: 'reports', label: 'Reports' }, { key: 'settings', label: 'Settings' },
+      ],
+      actions: ['view', 'add', 'edit', 'delete', 'approve'],
+      standards, divisions, subjects, academic_years: academicYears, departments: [...deptSet].sort(),
+    })
+  }
   return res.json(getScopeCatalog())
 })
 
@@ -792,22 +836,11 @@ router.get('/activities', async (req, res) => {
 })
 
 // Enhanced Admin Activity Monitoring (last login, failed logins, category filters & security alerts)
-router.get('/monitoring', (req, res) => {
+router.get('/monitoring', async (req, res) => {
   const category = String(req.query.category || 'all')
   const userId = req.query.user_id ? Number(req.query.user_id) : null
   const scope = req.query.scope === 'all' ? 'all' : 'sub_admins'
   const limit = Math.min(Math.max(Number(req.query.limit) || 120, 1), 300)
-
-  const subAdminSummary = db.prepare(`
-    SELECT u.id, u.full_name, u.email, u.department, u.account_status, u.is_active,
-           (SELECT MAX(created_at) FROM audit_logs a WHERE a.user_id = u.id AND a.action = 'LOGIN_OK') AS last_login,
-           (SELECT COUNT(*) FROM audit_logs a WHERE a.user_id = u.id AND a.action = 'LOGIN_OK') AS login_count,
-           (SELECT COUNT(*) FROM audit_logs a WHERE a.action = 'LOGIN_FAILED' AND a.details LIKE '%' || LOWER(u.email) || '%') AS failed_logins,
-           (SELECT COUNT(*) FROM audit_logs a WHERE a.entity_type = 'users' AND a.entity_id = u.id AND a.action = 'SUB_ADMIN_PERMISSIONS_UPDATED') AS permission_changes
-    FROM users u JOIN roles r ON r.id = u.role_id
-    WHERE r.name = 'Admin' AND u.is_root_admin = 0
-    ORDER BY u.full_name
-  `).all()
 
   const categoryClauses = {
     all: '1=1',
@@ -821,6 +854,51 @@ router.get('/monitoring', (req, res) => {
     security_alerts: "(a.action LIKE '%BLOCKED%' OR a.action IN ('LOGIN_FAILED','SUB_ADMIN_SUSPENDED','SUB_ADMIN_SESSIONS_REVOKED'))",
   }
   const catSql = categoryClauses[category] || '1=1'
+
+  if (isPgConfigured()) {
+    const subAdminSummary = await pgAll(`
+      SELECT u.id, u.full_name, u.email, COALESCE(dep.name, '') AS department, u.account_status, u.is_active,
+             (SELECT MAX(created_at) FROM audit_logs a WHERE a.user_id = u.id AND a.action = 'LOGIN_OK') AS last_login,
+             (SELECT COUNT(*)::int FROM audit_logs a WHERE a.user_id = u.id AND a.action = 'LOGIN_OK') AS login_count,
+             (SELECT COUNT(*)::int FROM audit_logs a WHERE a.action = 'LOGIN_FAILED' AND a.details LIKE '%' || LOWER(u.email) || '%') AS failed_logins,
+             (SELECT COUNT(*)::int FROM audit_logs a WHERE a.entity_type = 'users' AND a.entity_id = u.id AND a.action = 'SUB_ADMIN_PERMISSIONS_UPDATED') AS permission_changes
+      FROM users u JOIN roles r ON r.id = u.role_id
+      LEFT JOIN departments dep ON dep.id = u.department_id
+      WHERE r.name = 'Admin' AND COALESCE(u.is_root_admin, FALSE) = FALSE
+      ORDER BY u.full_name
+    `).catch(() => [])
+    let where = `WHERE ${catSql}`
+    const params = []
+    if (userId && Number.isInteger(userId)) {
+      params.push(userId)
+      where += ` AND a.user_id = $${params.length}`
+    } else if (scope === 'sub_admins' && category !== 'failed_logins' && category !== 'security_alerts') {
+      where += " AND r.name = 'Admin' AND COALESCE(u.is_root_admin, FALSE) = FALSE"
+    }
+    params.push(limit)
+    const activities = await pgAll(`
+      SELECT a.id, a.user_id, a.action, a.entity_type, a.entity_id, a.details, a.created_at,
+             u.full_name, u.email, r.name AS role_name, u.is_root_admin
+      FROM audit_logs a LEFT JOIN users u ON u.id = a.user_id LEFT JOIN roles r ON r.id = u.role_id
+      ${where} ORDER BY a.id DESC LIMIT $${params.length}
+    `, params).catch(() => [])
+    const securityAlertCount = Number((await pgGet(`
+      SELECT COUNT(*) AS c FROM audit_logs
+      WHERE action LIKE '%BLOCKED%' OR action IN ('LOGIN_FAILED','SUB_ADMIN_SUSPENDED','SUB_ADMIN_SESSIONS_REVOKED')
+    `).catch(() => null))?.c || 0)
+    return res.json({ summary: subAdminSummary, security_alert_count: securityAlertCount, activities })
+  }
+
+  const subAdminSummary = db.prepare(`
+    SELECT u.id, u.full_name, u.email, u.department, u.account_status, u.is_active,
+           (SELECT MAX(created_at) FROM audit_logs a WHERE a.user_id = u.id AND a.action = 'LOGIN_OK') AS last_login,
+           (SELECT COUNT(*) FROM audit_logs a WHERE a.user_id = u.id AND a.action = 'LOGIN_OK') AS login_count,
+           (SELECT COUNT(*) FROM audit_logs a WHERE a.action = 'LOGIN_FAILED' AND a.details LIKE '%' || LOWER(u.email) || '%') AS failed_logins,
+           (SELECT COUNT(*) FROM audit_logs a WHERE a.entity_type = 'users' AND a.entity_id = u.id AND a.action = 'SUB_ADMIN_PERMISSIONS_UPDATED') AS permission_changes
+    FROM users u JOIN roles r ON r.id = u.role_id
+    WHERE r.name = 'Admin' AND u.is_root_admin = 0
+    ORDER BY u.full_name
+  `).all()
 
   let where = `WHERE ${catSql}`
   const params = []
