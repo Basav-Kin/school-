@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { canAccessStudent, getTeacherDivisionIds, logAudit, requireAuth, requireModulePermission, requireRole } from '../auth.js'
 
 export function initAttendanceMgmt() {
@@ -1035,11 +1036,55 @@ router.get('/overview', (req, res) => {
 })
 
 // Bulk Mark Sheet (auto-detects Approved Leave & Holidays)
-router.get('/sheet', (req, res) => {
+router.get('/sheet', async (req, res) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
     ? String(req.query.date)
     : new Date().toISOString().slice(0, 10)
   const divisionId = req.query.division_id ? Number(req.query.division_id) : null
+
+  if (isPgConfigured()) {
+    const holiday = await pgGet("SELECT title FROM school_events WHERE event_type = 'Holiday' AND event_date = $1 LIMIT 1", [date]).catch(() => null)
+    const params = [date, date, date]
+    let where = "WHERE s.status = 'Active'"
+    if (divisionId) { params.push(divisionId); where += ` AND se.division_id = $${params.length}` }
+    const rawRows = await pgAll(
+      `SELECT s.id AS student_id, s.full_name, s.reg_no,
+              se.division_id, st.label || '-' || d.name AS class_label,
+              ast.name AS saved_status,
+              COALESCE(a.remarks, '') AS remarks,
+              COALESCE(a.is_submitted, FALSE) AS is_submitted,
+              COALESCE(a.submitted_at::TEXT, '') AS submitted_at,
+              mu.full_name AS submitted_by_name,
+              sl.reason AS approved_leave_reason
+       FROM students s
+       JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+       JOIN divisions d ON d.id = se.division_id
+       JOIN standards st ON st.id = d.standard_id
+       LEFT JOIN attendance a ON a.student_id = s.id AND a.date = $1
+       LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+       LEFT JOIN users mu ON mu.id = a.marked_by
+       LEFT JOIN student_leaves sl ON sl.student_id = s.id
+         AND sl.status = 'Approved'
+         AND sl.leave_date <= $2
+         AND COALESCE(sl.end_date, sl.leave_date) >= $3
+       ${where}
+       ORDER BY st.std_number, d.name, s.full_name`,
+      params
+    ).catch(() => [])
+    const rows = rawRows.map((r) => {
+      const dbToUi = r.saved_status === 'Half-day' ? 'Half Day' : r.saved_status === 'Approved Leave' ? 'On Leave' : (r.saved_status || 'Present')
+      return { ...r, on_approved_leave: Boolean(r.approved_leave_reason), status: r.approved_leave_reason ? 'On Leave' : dbToUi }
+    })
+    const submittedRow = rows.find((r) => r.is_submitted === true || r.is_submitted === 1)
+    return res.json({
+      date, is_holiday: Boolean(holiday), holiday_title: holiday?.title || null,
+      submission_info: submittedRow
+        ? { is_submitted: true, submitted_by_name: submittedRow.submitted_by_name, submitted_at: submittedRow.submitted_at }
+        : { is_submitted: false, submitted_by_name: null, submitted_at: null },
+      rows,
+    })
+  }
+
   const holiday = getHolidayOnDate(date)
 
   const params = [date, date, date]
@@ -1092,7 +1137,7 @@ router.get('/sheet', (req, res) => {
   })
 })
 
-router.post('/bulk', (req, res) => {
+router.post('/bulk', async (req, res) => {
   const date = String(req.body?.date || '').trim()
   const mode = req.body?.mode === 'submit' ? 'submit' : 'save'
   const entries = Array.isArray(req.body?.entries) ? req.body.entries : []
@@ -1100,12 +1145,48 @@ router.post('/bulk', (req, res) => {
     return res.status(400).json({ error: 'Valid date and entries required.' })
   }
 
+  if (isPgConfigured()) {
+    const holiday = await pgGet("SELECT title FROM school_events WHERE event_type = 'Holiday' AND event_date = $1 LIMIT 1", [date]).catch(() => null)
+    if (holiday) return res.status(409).json({ error: `Cannot mark regular attendance on holiday: ${holiday.title}.` })
+    if (req.user.role === 'Teacher') {
+      const divIds = [...new Set(entries.map((e) => Number(e.division_id)).filter(Number.isInteger))]
+      if (divIds.length > 0) {
+        const locked = await pgGet('SELECT 1 FROM attendance WHERE date = $1 AND division_id = ANY($2::int[]) AND is_submitted = TRUE LIMIT 1', [date, divIds])
+        if (locked) return res.status(409).json({ error: 'Attendance already submitted for this class and date. Please submit an Attendance Correction request.' })
+      }
+    }
+    const statusMap = new Map((await pgAll('SELECT name, id FROM attendance_statuses')).map((r) => [r.name, r.id]))
+    const isSubmitted = mode === 'submit'
+    const submittedAt = isSubmitted ? new Date().toISOString() : null
+    let saved = 0
+    for (const e of entries) {
+      const sid = Number(e.student_id)
+      const did = Number(e.division_id)
+      const stId = statusMap.get(mapUiStatusToDb(e.status))
+      const remarks = String(e.remarks || '').trim().slice(0, 200)
+      if (!Number.isInteger(sid) || !Number.isInteger(did) || !stId) continue
+      await pgQuery(
+        `INSERT INTO attendance (student_id, division_id, date, status_id, remarks, is_submitted, submitted_at, marked_by)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+         ON CONFLICT (student_id, date) DO UPDATE SET
+           status_id = EXCLUDED.status_id,
+           remarks = EXCLUDED.remarks,
+           is_submitted = CASE WHEN attendance.is_submitted = TRUE THEN TRUE ELSE EXCLUDED.is_submitted END,
+           submitted_at = COALESCE(attendance.submitted_at, EXCLUDED.submitted_at),
+           marked_by = EXCLUDED.marked_by`,
+        [sid, did, date, stId, remarks, isSubmitted, submittedAt, Number(req.user.id)]
+      )
+      saved += 1
+    }
+    logAudit(req.user.id, mode === 'submit' ? 'STUDENT_ATTENDANCE_SUBMIT' : 'STUDENT_ATTENDANCE_SAVE', 'attendance', null, `${date} saved=${saved} mode=${mode}`)
+    return res.json({ ok: true, date, saved, mode, submitted_at: submittedAt })
+  }
+
   const holiday = getHolidayOnDate(date)
   if (holiday) {
     return res.status(409).json({ error: `Cannot mark regular attendance on holiday: ${holiday.title}.` })
   }
 
-  // After submission, teachers cannot overwrite directly — must use correction workflow!
   if (req.user.role === 'Teacher') {
     const divIds = [...new Set(entries.map((e) => Number(e.division_id)).filter(Number.isInteger))]
     if (divIds.length > 0) {
@@ -1187,15 +1268,24 @@ router.get('/reports', (req, res) => {
 })
 
 // Student Leave Management
-router.get('/leaves', (_req, res) => {
-  const rows = db.prepare(`
-    SELECT l.*, s.full_name AS student_name, s.reg_no,
-           rev.full_name AS reviewed_by_name
-    FROM student_leaves l
-    JOIN students s ON s.id = l.student_id
-    LEFT JOIN users rev ON rev.id = l.reviewed_by
-    ORDER BY l.id DESC
-  `).all()
+router.get('/leaves', async (_req, res) => {
+  const rows = isPgConfigured()
+    ? await pgAll(`
+        SELECT l.*, s.full_name AS student_name, s.reg_no,
+               rev.full_name AS reviewed_by_name
+        FROM student_leaves l
+        JOIN students s ON s.id = l.student_id
+        LEFT JOIN users rev ON rev.id = l.reviewed_by
+        ORDER BY l.id DESC
+      `).catch(() => [])
+    : db.prepare(`
+        SELECT l.*, s.full_name AS student_name, s.reg_no,
+               rev.full_name AS reviewed_by_name
+        FROM student_leaves l
+        JOIN students s ON s.id = l.student_id
+        LEFT JOIN users rev ON rev.id = l.reviewed_by
+        ORDER BY l.id DESC
+      `).all()
   return res.json({ leaves: rows })
 })
 
@@ -1269,7 +1359,13 @@ router.patch('/leaves/:id', requireModulePermission('Attendance', 'approve'), (r
 })
 
 // Settings
-router.get('/settings', (_req, res) => {
+router.get('/settings', async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll('SELECT key, value FROM attendance_settings').catch(() => [])
+    const settings = {}
+    for (const r of rows) settings[r.key] = r.value
+    return res.json({ settings })
+  }
   return res.json({ settings: getSettingsMap() })
 })
 
