@@ -12,6 +12,7 @@ import {
   verifyPassword,
 } from '../auth.js'
 import { hashInviteToken, isRootAdminUser, validatePasswordPolicy } from '../rootAdmin.js'
+import { isPgConfigured } from '../pgDb.js'
 import {
   buildOtpAuthUri,
   generateBase32Secret,
@@ -348,7 +349,7 @@ router.post('/sessions/:id/revoke', requireParentMode, (req, res) => {
 // ---------- ADMIN: PASSWORD RESET REQUEST QUEUE (ZERO COST) ----------
 
 router.get('/admin/reset-requests', requireRole('Admin'), (req, res) => {
-  const isRoot = isRootAdminUser(req.user.id)
+  const isRoot = req.user?.is_root_admin === true || (!isPgConfigured() && isRootAdminUser(req.user.id))
   const rows = db.prepare(`
     SELECT r.id, r.identifier, r.note, r.status, r.expires_at, r.used_at, r.created_at,
            u.full_name, u.email, ro.name AS role_name
@@ -373,7 +374,7 @@ router.post('/admin/reset-requests/:id/issue', requireRole('Admin'), (req, res) 
   `).get(id)
   if (!row || !row.user_id) return res.status(404).json({ error: 'No active user linked to this reset request.' })
   if (row.status === 'Completed') return res.status(409).json({ error: 'Already completed.' })
-  if ((row.is_root_admin === 1 || row.role_name === 'Admin') && !isRootAdminUser(req.user.id)) {
+  if ((row.is_root_admin === 1 || row.role_name === 'Admin') && !(req.user?.is_root_admin === true || (!isPgConfigured() && isRootAdminUser(req.user.id)))) {
     logAudit(req.user.id, 'PASSWORD_RESET_BLOCKED', 'password_reset_requests', id, `Attempted admin/root reset target_user=${row.user_id}`)
     return res.status(403).json({ error: 'Only the Root Admin can issue password reset links for Admin accounts.' })
   }
@@ -408,7 +409,7 @@ router.patch('/admin/reset-requests/:id/reject', requireRole('Admin'), (req, res
     WHERE r.id = ?
   `).get(id)
   if (!target) return res.status(404).json({ error: 'Pending request not found.' })
-  if ((target.is_root_admin === 1 || target.role_name === 'Admin') && !isRootAdminUser(req.user.id)) {
+  if ((target.is_root_admin === 1 || target.role_name === 'Admin') && !(req.user?.is_root_admin === true || (!isPgConfigured() && isRootAdminUser(req.user.id)))) {
     return res.status(403).json({ error: 'Only the Root Admin can reject password reset requests for Admin accounts.' })
   }
   const r = db.prepare("UPDATE password_reset_requests SET status = 'Rejected' WHERE id = ? AND status = 'Pending'").run(id)

@@ -199,7 +199,7 @@ const router = Router()
 router.use(requireAuth)
 router.use(requireRole('Admin'))
 router.use((req, res, next) => {
-  if (isRootAdminUser(req.user.id)) return next()
+  if (req.user?.is_root_admin === true || (!isPgConfigured() && isRootAdminUser(req.user.id))) return next()
   const pathLower = String(req.path || '').toLowerCase()
   const method = String(req.method || 'GET').toUpperCase()
   const isPayroll = pathLower.startsWith('/payroll')
