@@ -562,7 +562,7 @@ router.post('/academic-years/:id/divide-semesters', requireRole('Admin'), async 
 })
 
 // Built-in Calendar Month View (maps every date -> academic year, semester, holidays, substitutions & active classes!)
-router.get('/calendar/month', (req, res) => {
+router.get('/calendar/month', async (req, res) => {
   const now = new Date()
   const year = Math.min(2100, Math.max(2000, Number(req.query.year) || now.getFullYear()))
   const month = Math.min(12, Math.max(1, Number(req.query.month) || (now.getMonth() + 1)))
@@ -571,15 +571,28 @@ router.get('/calendar/month', (req, res) => {
   const mm = String(month).padStart(2, '0')
   const daysInMonth = new Date(Date.UTC(year, month, 0)).getUTCDate()
 
-  const academicYears = db.prepare('SELECT * FROM academic_years ORDER BY start_date').all()
-  const semesters = db.prepare('SELECT * FROM semesters ORDER BY start_date').all()
-  const events = db.prepare('SELECT * FROM school_events WHERE event_date LIKE ? ORDER BY event_date').all(`${year}-${mm}-%`)
-  const monthSubs = db.prepare(`
-    SELECT s.timetable_id, s.sub_date, rep.full_name AS substitute_teacher_name
-    FROM timetable_substitutions s JOIN users rep ON rep.id = s.substitute_teacher_id
-    WHERE s.sub_date LIKE ?
-  `).all(`${year}-${mm}-%`)
-  const allSlots = getAllSlots()
+  let academicYears, semesters, events, monthSubs, allSlots
+  if (isPgConfigured()) {
+    academicYears = await pgAll('SELECT * FROM academic_years ORDER BY start_date').catch(() => [])
+    semesters = await pgAll('SELECT * FROM semesters ORDER BY start_date').catch(() => [])
+    events = await pgAll('SELECT * FROM school_events WHERE event_date::text LIKE $1 ORDER BY event_date', [`${year}-${mm}-%`]).catch(() => [])
+    monthSubs = await pgAll(`
+      SELECT s.timetable_id, s.sub_date, rep.full_name AS substitute_teacher_name
+      FROM timetable_substitutions s JOIN users rep ON rep.id = s.substitute_teacher_id
+      WHERE s.sub_date::text LIKE $1
+    `, [`${year}-${mm}-%`]).catch(() => [])
+    allSlots = await getAllSlotsPg()
+  } else {
+    academicYears = db.prepare('SELECT * FROM academic_years ORDER BY start_date').all()
+    semesters = db.prepare('SELECT * FROM semesters ORDER BY start_date').all()
+    events = db.prepare('SELECT * FROM school_events WHERE event_date LIKE ? ORDER BY event_date').all(`${year}-${mm}-%`)
+    monthSubs = db.prepare(`
+      SELECT s.timetable_id, s.sub_date, rep.full_name AS substitute_teacher_name
+      FROM timetable_substitutions s JOIN users rep ON rep.id = s.substitute_teacher_id
+      WHERE s.sub_date LIKE ?
+    `).all(`${year}-${mm}-%`)
+    allSlots = getAllSlots()
+  }
 
   const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
   const calendarDays = []
@@ -590,9 +603,9 @@ router.get('/calendar/month', (req, res) => {
     const dow = new Date(`${dateStr}T12:00:00Z`).getUTCDay()
     const dayName = dayNames[dow]
 
-    const activeAy = academicYears.find((ay) => ay.start_date <= dateStr && dateStr <= ay.end_date) || null
-    const activeSem = semesters.find((s) => s.start_date && s.end_date && s.start_date <= dateStr && dateStr <= s.end_date) || null
-    const dayEvents = events.filter((ev) => ev.event_date === dateStr)
+    const activeAy = academicYears.find((ay) => String(ay.start_date).slice(0, 10) <= dateStr && dateStr <= String(ay.end_date).slice(0, 10)) || null
+    const activeSem = semesters.find((s) => s.start_date && s.end_date && String(s.start_date).slice(0, 10) <= dateStr && dateStr <= String(s.end_date).slice(0, 10)) || null
+    const dayEvents = events.filter((ev) => String(ev.event_date).slice(0, 10) === dateStr)
     const isHoliday = dow === 0 || dayEvents.some((ev) => ev.event_type === 'Holiday' || ev.event_type === 'Vacation')
 
     let classes = []
@@ -600,13 +613,13 @@ router.get('/calendar/month', (req, res) => {
       classes = allSlots
         .filter((sl) => {
           if (sl.day_of_week !== dayName) return false
-          if (divisionId && sl.division_id !== divisionId) return false
-          if (teacherId && sl.teacher_user_id !== teacherId) return false
-          if (activeSem && sl.semester_id && sl.semester_id !== activeSem.id) return false
+          if (divisionId && Number(sl.division_id) !== divisionId) return false
+          if (teacherId && Number(sl.teacher_user_id) !== teacherId) return false
+          if (activeSem && sl.semester_id && Number(sl.semester_id) !== Number(activeSem.id)) return false
           return true
         })
         .map((sl) => {
-          const sub = monthSubs.find((x) => x.timetable_id === sl.id && x.sub_date === dateStr)
+          const sub = monthSubs.find((x) => Number(x.timetable_id) === Number(sl.id) && String(x.sub_date).slice(0, 10) === dateStr)
           return { ...sl, substitute_teacher_name: sub?.substitute_teacher_name || null }
         })
     }
@@ -698,7 +711,7 @@ router.delete('/calendar/events/:id', requireRole('Admin'), async (req, res) => 
 })
 
 // Create timetable slot with ALL 6 automatic conflict, availability & workload checks
-router.post('/slots', requireRole('Admin'), (req, res) => {
+router.post('/slots', requireRole('Admin'), async (req, res) => {
   const academicYearId = req.body?.academic_year_id ? Number(req.body.academic_year_id) : null
   const semesterId = req.body?.semester_id ? Number(req.body.semester_id) : null
   const divisionId = Number(req.body?.division_id)
@@ -717,6 +730,55 @@ router.post('/slots', requireRole('Admin'), (req, res) => {
   }
 
   const issues = []
+  if (isPgConfigured()) {
+    const teacherClash = await pgGet(`
+      SELECT t.start_time, t.end_time, st.label || '-' || d.name AS class_label
+      FROM timetables t
+      JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
+      WHERE t.teacher_user_id = $1 AND t.day_of_week = $2 AND NOT (t.end_time <= $3 OR t.start_time >= $4)
+    `, [teacherId, day, startTime, endTime])
+    if (teacherClash) {
+      issues.push(`Teacher clash: already teaching ${teacherClash.class_label} (${teacherClash.start_time}–${teacherClash.end_time}) on ${day}.`)
+    }
+    const classClash = await pgGet(`
+      SELECT t.start_time, t.end_time, sub.name AS subject_name
+      FROM timetables t JOIN subjects sub ON sub.id = t.subject_id
+      WHERE t.division_id = $1 AND t.day_of_week = $2 AND NOT (t.end_time <= $3 OR t.start_time >= $4)
+    `, [divisionId, day, startTime, endTime])
+    if (classClash) {
+      issues.push(`Class clash: already occupied by ${classClash.subject_name} (${classClash.start_time}–${classClash.end_time}) on ${day}.`)
+    }
+    if (roomId) {
+      const roomClash = await pgGet(`
+        SELECT t.start_time, t.end_time, st.label || '-' || d.name AS class_label
+        FROM timetables t
+        JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
+        WHERE t.room_id = $1 AND t.day_of_week = $2 AND NOT (t.end_time <= $3 OR t.start_time >= $4)
+      `, [roomId, day, startTime, endTime])
+      if (roomClash) {
+        issues.push(`Classroom clash: room already used by ${roomClash.class_label} (${roomClash.start_time}–${roomClash.end_time}) on ${day}.`)
+      }
+    }
+    const avail = await pgGet('SELECT availability_status FROM root_teacher_profile WHERE user_id = $1', [teacherId]).catch(() => null)
+    if (avail && ['On Leave', 'Busy'].includes(avail.availability_status)) {
+      issues.push(`Teacher unavailable: marked as "${avail.availability_status}".`)
+    }
+    const maxLoad = Number((await pgGet("SELECT value FROM timetable_settings WHERE key = 'max_weekly_periods_per_teacher'").catch(() => null))?.value || 30)
+    const currentLoad = Number((await pgGet('SELECT COUNT(*) AS c FROM timetables WHERE teacher_user_id = $1', [teacherId]))?.c || 0)
+    if (currentLoad >= maxLoad) {
+      issues.push(`Workload limit exceeded: teacher already has ${currentLoad}/${maxLoad} weekly periods.`)
+    }
+    if (issues.length > 0) {
+      logAudit(req.user.id, 'TIMETABLE_CONFLICT_ALERT', 'timetables', null, `${day} ${startTime}-${endTime}: ${issues.join(' | ')}`)
+      return res.status(409).json({ error: issues.join(' | '), issues })
+    }
+    const r = await pgGet(`
+      INSERT INTO timetables (academic_year_id, semester_id, division_id, subject_id, teacher_user_id, room_id, day_of_week, start_time, end_time)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id
+    `, [academicYearId, semesterId, divisionId, subjectId, teacherId, roomId, day, startTime, endTime])
+    logAudit(req.user.id, 'TIMETABLE_SLOT_CREATE', 'timetables', r?.id, `${day} ${startTime}-${endTime}`)
+    return res.status(201).json({ ok: true, id: r?.id, checks_passed: 6 })
+  }
 
   // Check 1 & 6: Teacher already assigned / overlapping period
   const teacherClash = db.prepare(`
@@ -795,8 +857,47 @@ router.delete('/slots/:id', requireRole('Admin'), async (req, res) => {
 })
 
 // Edit an existing timetable slot (with teacher & room clash detection)
-router.put('/slots/:id', requireRole('Admin'), (req, res) => {
+router.put('/slots/:id', requireRole('Admin'), async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    const existing = await pgGet('SELECT * FROM timetables WHERE id = $1', [id])
+    if (!existing) return res.status(404).json({ error: 'Timetable slot not found.' })
+    const divisionId = req.body?.division_id ? Number(req.body.division_id) : existing.division_id
+    const subjectId = req.body?.subject_id ? Number(req.body.subject_id) : existing.subject_id
+    const teacherId = req.body?.teacher_user_id ? Number(req.body.teacher_user_id) : existing.teacher_user_id
+    const roomId = req.body?.room_id === '' ? null : (req.body?.room_id ? Number(req.body.room_id) : existing.room_id)
+    const day = req.body?.day_of_week || existing.day_of_week
+    const startTime = req.body?.start_time || existing.start_time
+    const endTime = req.body?.end_time || existing.end_time
+    if (!DAYS.includes(day) || !/^\d{2}:\d{2}$/.test(startTime) || !/^\d{2}:\d{2}$/.test(endTime) || endTime <= startTime) {
+      return res.status(400).json({ error: 'Valid day, start time, and end time required.' })
+    }
+    const teacherClash = await pgGet(`
+      SELECT id FROM timetables WHERE id != $1 AND teacher_user_id = $2 AND day_of_week = $3 AND NOT (end_time <= $4 OR start_time >= $5)
+    `, [id, teacherId, day, startTime, endTime])
+    if (teacherClash) return res.status(409).json({ error: 'Overlapping period: this teacher already has a class at that time.' })
+    if (roomId) {
+      const roomClash = await pgGet(`
+        SELECT id FROM timetables WHERE id != $1 AND room_id = $2 AND day_of_week = $3 AND NOT (end_time <= $4 OR start_time >= $5)
+      `, [id, roomId, day, startTime, endTime])
+      if (roomClash) return res.status(409).json({ error: 'Classroom clash: that room is occupied during that time slot.' })
+    }
+    await pgRun(`
+      UPDATE timetables SET division_id = $1, subject_id = $2, teacher_user_id = $3, room_id = $4, day_of_week = $5, start_time = $6, end_time = $7 WHERE id = $8
+    `, [divisionId, subjectId, teacherId, roomId, day, startTime, endTime, id])
+    const slotInfo = await pgGet(`
+      SELECT st.label || '-' || d.name AS class_label, sub.name AS subject_name
+      FROM divisions d JOIN standards st ON st.id = d.standard_id JOIN subjects sub ON sub.id = $1 WHERE d.id = $2
+    `, [subjectId, divisionId]).catch(() => null)
+    await pgRun(`
+      INSERT INTO teacher_notifications (teacher_user_id, timetable_id, title, body, is_read) VALUES ($1, $2, $3, $4, 0)
+    `, [teacherId, id, 'Period Changed', `Your ${slotInfo?.subject_name || 'class'} period for ${slotInfo?.class_label || ''} has been updated to ${day} (${startTime}–${endTime}).`]).catch(() => {})
+    await pgRun(`
+      INSERT INTO notices (title, body, scope, division_id, created_by, is_published) VALUES ($1, $2, 'Division', $3, $4, 1)
+    `, [`Timetable Change (${slotInfo?.class_label || 'Class'})`, `${slotInfo?.subject_name || 'Class'} has been updated to ${day} (${startTime}–${endTime}).`, divisionId, req.user.id]).catch(() => {})
+    logAudit(req.user.id, 'TIMETABLE_SLOT_UPDATE', 'timetables', id, `${day} ${startTime}-${endTime} notified=teacher+parents`)
+    return res.json({ ok: true, id })
+  }
   const existing = db.prepare('SELECT * FROM timetables WHERE id = ?').get(id)
   if (!existing) return res.status(404).json({ error: 'Timetable slot not found.' })
 
@@ -1019,21 +1120,31 @@ router.get('/class/:divisionId', async (req, res) => {
 })
 
 // Root Admin Personal Teaching Profile (dual interface under ONE login account!)
-router.get('/root-teacher/profile', requireRole('Admin'), (req, res) => {
-  let profile = db.prepare('SELECT * FROM root_teacher_profile WHERE user_id = ?').get(req.user.id)
-  if (!profile) {
-    db.prepare('INSERT INTO root_teacher_profile (user_id, teacher_role_enabled, availability_status) VALUES (?, 0, ?)').run(req.user.id, 'Available')
+router.get('/root-teacher/profile', requireRole('Admin'), async (req, res) => {
+  let profile, mySlots
+  if (isPgConfigured()) {
+    profile = await pgGet('SELECT * FROM root_teacher_profile WHERE user_id = $1', [req.user.id]).catch(() => null)
+    if (!profile) {
+      await pgRun('INSERT INTO root_teacher_profile (user_id, teacher_role_enabled, availability_status) VALUES ($1, 0, $2) ON CONFLICT (user_id) DO NOTHING', [req.user.id, 'Available']).catch(() => {})
+      profile = { user_id: req.user.id, teacher_role_enabled: 0, availability_status: 'Available', specialization: '' }
+    }
+    mySlots = (await getAllSlotsPg()).filter((s) => Number(s.teacher_user_id) === Number(req.user.id))
+  } else {
     profile = db.prepare('SELECT * FROM root_teacher_profile WHERE user_id = ?').get(req.user.id)
+    if (!profile) {
+      db.prepare('INSERT INTO root_teacher_profile (user_id, teacher_role_enabled, availability_status) VALUES (?, 0, ?)').run(req.user.id, 'Available')
+      profile = db.prepare('SELECT * FROM root_teacher_profile WHERE user_id = ?').get(req.user.id)
+    }
+    mySlots = getAllSlots().filter((s) => s.teacher_user_id === req.user.id)
   }
   const todayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date().getDay()]
-  const mySlots = getAllSlots().filter((s) => s.teacher_user_id === req.user.id)
   const todayClasses = mySlots.filter((s) => s.day_of_week === todayName)
   const rooms = [...new Set(mySlots.map((s) => s.room_name).filter((r) => r && r !== '—'))]
 
   return res.json({
     profile: {
       ...profile,
-      teacher_role_enabled: profile.teacher_role_enabled === 1,
+      teacher_role_enabled: Number(profile.teacher_role_enabled) === 1,
     },
     today_name: todayName,
     today_classes: todayClasses,
@@ -1041,21 +1152,33 @@ router.get('/root-teacher/profile', requireRole('Admin'), (req, res) => {
   })
 })
 
-router.put('/root-teacher/profile', requireRole('Admin'), (req, res) => {
+router.put('/root-teacher/profile', requireRole('Admin'), async (req, res) => {
   const enabled = req.body?.teacher_role_enabled ? 1 : 0
   const allowedAvail = new Set(['Available', 'Busy', 'In Meeting', 'On Leave'])
   const avail = allowedAvail.has(req.body?.availability_status) ? req.body.availability_status : 'Available'
   const spec = String(req.body?.specialization || '').trim().slice(0, 120)
 
-  db.prepare(`
-    INSERT INTO root_teacher_profile (user_id, teacher_role_enabled, availability_status, specialization, updated_at)
-    VALUES (?, ?, ?, ?, datetime('now'))
-    ON CONFLICT(user_id) DO UPDATE SET
-      teacher_role_enabled = excluded.teacher_role_enabled,
-      availability_status = excluded.availability_status,
-      specialization = excluded.specialization,
-      updated_at = datetime('now')
-  `).run(req.user.id, enabled, avail, spec)
+  if (isPgConfigured()) {
+    await pgRun(`
+      INSERT INTO root_teacher_profile (user_id, teacher_role_enabled, availability_status, specialization, updated_at)
+      VALUES ($1, $2, $3, $4, NOW()::TEXT)
+      ON CONFLICT(user_id) DO UPDATE SET
+        teacher_role_enabled = EXCLUDED.teacher_role_enabled,
+        availability_status = EXCLUDED.availability_status,
+        specialization = EXCLUDED.specialization,
+        updated_at = NOW()::TEXT
+    `, [req.user.id, enabled, avail, spec])
+  } else {
+    db.prepare(`
+      INSERT INTO root_teacher_profile (user_id, teacher_role_enabled, availability_status, specialization, updated_at)
+      VALUES (?, ?, ?, ?, datetime('now'))
+      ON CONFLICT(user_id) DO UPDATE SET
+        teacher_role_enabled = excluded.teacher_role_enabled,
+        availability_status = excluded.availability_status,
+        specialization = excluded.specialization,
+        updated_at = datetime('now')
+    `).run(req.user.id, enabled, avail, spec)
+  }
 
   logAudit(req.user.id, 'ROOT_TEACHER_PROFILE_UPDATE', 'root_teacher_profile', req.user.id, `enabled=${enabled} avail=${avail}`)
   return res.json({
@@ -1070,18 +1193,26 @@ router.put('/root-teacher/profile', requireRole('Admin'), (req, res) => {
 })
 
 // Notify a specific teacher directly about their timetable (in-app Teacher Bell ONLY)
-router.post('/teacher/:id/notify', requireRole('Admin'), (req, res) => {
+router.post('/teacher/:id/notify', requireRole('Admin'), async (req, res) => {
   const teacherId = Number(req.params.id)
-  const teacher = db.prepare('SELECT id, full_name FROM users WHERE id = ?').get(teacherId)
+  const teacher = isPgConfigured()
+    ? await pgGet('SELECT id, full_name FROM users WHERE id = $1', [teacherId])
+    : db.prepare('SELECT id, full_name FROM users WHERE id = ?').get(teacherId)
   if (!teacher) return res.status(404).json({ error: 'Teacher not found.' })
-  const count = db.prepare('SELECT COUNT(*) AS c FROM timetables WHERE teacher_user_id = ?').get(teacherId).c
+  const count = isPgConfigured()
+    ? Number((await pgGet('SELECT COUNT(*) AS c FROM timetables WHERE teacher_user_id = $1', [teacherId]))?.c || 0)
+    : db.prepare('SELECT COUNT(*) AS c FROM timetables WHERE teacher_user_id = ?').get(teacherId).c
   const title = String(req.body?.title || 'Timetable Updated').trim().slice(0, 100)
   const body = String(req.body?.body || `Your teaching timetable has been updated (${count} weekly period(s)). Please review My Teaching Timetable.`).trim().slice(0, 300)
 
-  db.prepare(`
-    INSERT INTO teacher_notifications (teacher_user_id, title, body, is_read)
-    VALUES (?, ?, ?, 0)
-  `).run(teacherId, title, body)
+  if (isPgConfigured()) {
+    await pgRun(`INSERT INTO teacher_notifications (teacher_user_id, title, body, is_read) VALUES ($1, $2, $3, 0)`, [teacherId, title, body])
+  } else {
+    db.prepare(`
+      INSERT INTO teacher_notifications (teacher_user_id, title, body, is_read)
+      VALUES (?, ?, ?, 0)
+    `).run(teacherId, title, body)
+  }
   logAudit(req.user.id, 'TEACHER_TIMETABLE_NOTIFY', 'teacher_notifications', teacherId, title)
   return res.status(201).json({ ok: true, message: `Notification sent directly to ${teacher.full_name}.` })
 })
@@ -1145,53 +1276,71 @@ router.delete('/periods/:id', requireRole('Admin'), async (req, res) => {
 })
 
 // Substitution Management — absent teachers + their scheduled periods + available substitutes
-router.get('/substitutions/absent-plan', requireRole('Admin', 'Teacher'), (req, res) => {
+router.get('/substitutions/absent-plan', requireRole('Admin', 'Teacher'), async (req, res) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
     ? String(req.query.date)
     : new Date().toISOString().slice(0, 10)
   const dayName = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'][new Date(`${date}T12:00:00Z`).getUTCDay()]
 
-  // Absent / on-leave teachers for the date
-  const absentTeachers = db.prepare(`
-    SELECT DISTINCT u.id, u.full_name, u.email,
-           COALESCE(sa.status, 'Approved Leave') AS reason_status
-    FROM users u
-    JOIN roles r ON r.id = u.role_id
-    LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date = ?
-    LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date = ? AND sl.status = 'Approved'
-    WHERE r.name = 'Teacher'
-      AND (sa.status IN ('Absent', 'Approved Leave', 'On Leave') OR sl.id IS NOT NULL)
-    ORDER BY u.full_name
-  `).all(date, date)
+  let absentTeachers, allSlots, allTeachers, existingSubs
+  if (isPgConfigured()) {
+    absentTeachers = await pgAll(`
+      SELECT DISTINCT u.id, u.full_name, u.email,
+             COALESCE(sa.status, 'Approved Leave') AS reason_status
+      FROM users u
+      JOIN roles r ON r.id = u.role_id
+      LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date::text = $1
+      LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date::text = $2 AND sl.status = 'Approved'
+      WHERE r.name = 'Teacher'
+        AND (sa.status IN ('Absent', 'Approved Leave', 'On Leave') OR sl.id IS NOT NULL)
+      ORDER BY u.full_name
+    `, [date, date]).catch(() => [])
+    allSlots = await getAllSlotsPg()
+    allTeachers = await pgAll(`
+      SELECT u.id, u.full_name FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE r.name IN ('Teacher', 'Admin') AND u.is_active = TRUE ORDER BY u.full_name
+    `).catch(() => [])
+    existingSubs = await pgAll('SELECT timetable_id, substitute_teacher_id FROM timetable_substitutions WHERE sub_date::text = $1', [date]).catch(() => [])
+  } else {
+    absentTeachers = db.prepare(`
+      SELECT DISTINCT u.id, u.full_name, u.email,
+             COALESCE(sa.status, 'Approved Leave') AS reason_status
+      FROM users u
+      JOIN roles r ON r.id = u.role_id
+      LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date = ?
+      LEFT JOIN staff_leaves sl ON sl.staff_user_id = u.id AND sl.leave_date = ? AND sl.status = 'Approved'
+      WHERE r.name = 'Teacher'
+        AND (sa.status IN ('Absent', 'Approved Leave', 'On Leave') OR sl.id IS NOT NULL)
+      ORDER BY u.full_name
+    `).all(date, date)
+    allSlots = getAllSlots()
+    allTeachers = db.prepare(`
+      SELECT u.id, u.full_name
+      FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE r.name IN ('Teacher', 'Admin') AND u.is_active = 1
+      ORDER BY u.full_name
+    `).all()
+    existingSubs = db.prepare('SELECT timetable_id, substitute_teacher_id FROM timetable_substitutions WHERE sub_date = ?').all(date)
+  }
 
-  const absentIds = new Set(absentTeachers.map((t) => t.id))
-  const allSlots = getAllSlots()
+  const absentIds = new Set(absentTeachers.map((t) => Number(t.id)))
   const daySlots = allSlots.filter((s) => s.day_of_week === dayName)
-
-  const allTeachers = db.prepare(`
-    SELECT u.id, u.full_name
-    FROM users u JOIN roles r ON r.id = u.role_id
-    WHERE r.name IN ('Teacher', 'Admin') AND u.is_active = 1
-    ORDER BY u.full_name
-  `).all()
-
-  const existingSubs = db.prepare('SELECT timetable_id, substitute_teacher_id FROM timetable_substitutions WHERE sub_date = ?').all(date)
-  const subBySlot = new Map(existingSubs.map((x) => [x.timetable_id, x.substitute_teacher_id]))
+  const subBySlot = new Map(existingSubs.map((x) => [Number(x.timetable_id), x.substitute_teacher_id]))
 
   // Periods of absent teachers + available substitute teachers for each period
   const affectedPeriods = daySlots
-    .filter((s) => absentIds.has(s.teacher_user_id))
+    .filter((s) => absentIds.has(Number(s.teacher_user_id)))
     .map((s) => {
       const available = allTeachers.filter((t) => {
-        if (t.id === s.teacher_user_id || absentIds.has(t.id)) return false
+        if (Number(t.id) === Number(s.teacher_user_id) || absentIds.has(Number(t.id))) return false
         const busy = daySlots.some(
-          (o) => o.teacher_user_id === t.id && !(o.end_time <= s.start_time || o.start_time >= s.end_time)
+          (o) => Number(o.teacher_user_id) === Number(t.id) && !(o.end_time <= s.start_time || o.start_time >= s.end_time)
         )
         return !busy
       })
       return {
         ...s,
-        assigned_substitute_id: subBySlot.get(s.id) || null,
+        assigned_substitute_id: subBySlot.get(Number(s.id)) || null,
         available_substitutes: available,
       }
     })
@@ -1234,11 +1383,41 @@ router.get('/substitutions', async (_req, res) => {
   return res.json({ substitutions: rows })
 })
 
-router.post('/substitutions', requireRole('Admin'), (req, res) => {
+router.post('/substitutions', requireRole('Admin'), async (req, res) => {
   const timetableId = Number(req.body?.timetable_id)
   const subDate = String(req.body?.sub_date || new Date().toISOString().slice(0, 10))
   const subTeacherId = Number(req.body?.substitute_teacher_id)
   const reason = String(req.body?.reason || '').trim().slice(0, 200)
+  if (isPgConfigured()) {
+    const slot = await pgGet(`
+      SELECT t.id, t.division_id, t.teacher_user_id, t.day_of_week, t.start_time, t.end_time,
+             st.label || '-' || d.name AS class_label, sub.name AS subject_name
+      FROM timetables t
+      JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
+      JOIN subjects sub ON sub.id = t.subject_id WHERE t.id = $1
+    `, [timetableId])
+    if (!slot || !Number.isInteger(subTeacherId) || !/^\d{4}-\d{2}-\d{2}$/.test(subDate)) {
+      return res.status(400).json({ error: 'Valid timetable slot, date, and substitute teacher required.' })
+    }
+    const r = await pgGet(`
+      INSERT INTO timetable_substitutions (timetable_id, sub_date, original_teacher_id, substitute_teacher_id, reason, status, created_by)
+      VALUES ($1, $2, $3, $4, $5, 'Assigned', $6) RETURNING id
+    `, [timetableId, subDate, slot.teacher_user_id, subTeacherId, reason, req.user.id])
+    await pgRun(`
+      INSERT INTO teacher_notifications (teacher_user_id, timetable_id, title, body, is_read) VALUES ($1, $2, $3, $4, 0)
+    `, [subTeacherId, timetableId, `Substitution Assigned (${subDate})`, `Please cover ${slot.subject_name} for ${slot.class_label} (${slot.start_time}–${slot.end_time}).${reason ? ` Reason: ${reason}` : ''}`]).catch(() => {})
+    const repTeacher = await pgGet('SELECT full_name FROM users WHERE id = $1', [subTeacherId]).catch(() => null)
+    if (slot.teacher_user_id && Number(slot.teacher_user_id) !== subTeacherId) {
+      await pgRun(`
+        INSERT INTO teacher_notifications (teacher_user_id, timetable_id, title, body, is_read) VALUES ($1, $2, $3, $4, 0)
+      `, [slot.teacher_user_id, timetableId, `Class Covered (${subDate})`, `${repTeacher?.full_name || 'Substitute'} will cover your ${slot.subject_name} class (${slot.class_label}, ${slot.start_time}–${slot.end_time}).`]).catch(() => {})
+    }
+    await pgRun(`
+      INSERT INTO notices (title, body, scope, division_id, created_by, is_published) VALUES ($1, $2, 'Division', $3, $4, 1)
+    `, [`Timetable Substitution (${subDate})`, `${repTeacher?.full_name || 'Substitute teacher'} will cover ${slot.subject_name} for ${slot.class_label} (${slot.start_time}–${slot.end_time}).`, slot.division_id, req.user.id]).catch(() => {})
+    logAudit(req.user.id, 'TIMETABLE_SUBSTITUTION_ASSIGN', 'timetable_substitutions', r?.id, `${subDate} slot=${timetableId} notified=true`)
+    return res.status(201).json({ ok: true, id: r?.id, notified: true })
+  }
   const slot = db.prepare(`
     SELECT t.id, t.division_id, t.teacher_user_id, t.day_of_week, t.start_time, t.end_time,
            st.label || '-' || d.name AS class_label, sub.name AS subject_name
@@ -1295,7 +1474,22 @@ router.post('/substitutions', requireRole('Admin'), (req, res) => {
 })
 
 // Publish Timetable: notify ALL scheduled teachers + publish school notice for students/parents
-router.post('/publish', requireRole('Admin'), (req, res) => {
+router.post('/publish', requireRole('Admin'), async (req, res) => {
+  if (isPgConfigured()) {
+    const slots = await getAllSlotsPg()
+    const teacherIds = [...new Set(slots.map((s) => s.teacher_user_id))]
+    for (const tid of teacherIds) {
+      const count = slots.filter((s) => Number(s.teacher_user_id) === Number(tid)).length
+      await pgRun(`INSERT INTO teacher_notifications (teacher_user_id, title, body, is_read) VALUES ($1, 'Timetable Published', $2, 0)`, [tid, `The updated school timetable has been published (${count} weekly period(s) assigned to you).`]).catch(() => {})
+    }
+    await pgRun(`INSERT INTO notices (title, body, scope, created_by, is_published) VALUES ('School Timetable Published', $1, 'School', $2, 1)`, [`The latest school timetable (${slots.length} weekly classes) is now live. Please check your class Timetable.`, req.user.id]).catch(() => {})
+    logAudit(req.user.id, 'TIMETABLE_PUBLISHED', 'timetables', null, `notified_teachers=${teacherIds.length}`)
+    return res.status(201).json({
+      ok: true,
+      notified_teachers: teacherIds.length,
+      message: `Timetable published! Notified ${teacherIds.length} teacher(s) and posted a notice for students & parents.`,
+    })
+  }
   const slots = getAllSlots()
   const teacherIds = [...new Set(slots.map((s) => s.teacher_user_id))]
   const insNotif = db.prepare(`
@@ -1361,19 +1555,56 @@ router.get('/notifications', requireRole('Admin', 'Teacher'), async (req, res) =
 })
 
 // Reports — all 8 live database-driven reports
-router.get('/reports', requireRole('Admin', 'Teacher'), (_req, res) => {
-  const slots = getAllSlots()
-  const periods = db.prepare('SELECT * FROM timetable_periods WHERE is_break = 0 ORDER BY period_no, start_time').all()
+router.get('/reports', requireRole('Admin', 'Teacher'), async (_req, res) => {
+  let slots, periods, maxLoad, teachers, rooms, substitutions, byTeacher, byClass, bySubject, byDay
+  if (isPgConfigured()) {
+    slots = await getAllSlotsPg()
+    periods = await pgAll('SELECT * FROM timetable_periods WHERE is_break = 0 ORDER BY period_no, start_time').catch(() => [])
+    maxLoad = Number((await pgGet("SELECT value FROM timetable_settings WHERE key = 'max_weekly_periods_per_teacher'").catch(() => null))?.value || 30)
+    teachers = await pgAll(`SELECT u.id, u.full_name, u.email FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name IN ('Teacher', 'Admin') AND u.is_active = TRUE ORDER BY u.full_name`).catch(() => [])
+    rooms = await pgAll('SELECT id, name, capacity FROM rooms ORDER BY name').catch(() => [])
+    substitutions = await pgAll(`
+      SELECT s.sub_date, t.day_of_week, t.start_time, t.end_time,
+             st.label || '-' || d.name AS class_label, sub.name AS subject_name,
+             orig.full_name AS original_teacher_name, rep.full_name AS substitute_teacher_name,
+             s.reason, s.status
+      FROM timetable_substitutions s
+      JOIN timetables t ON t.id = s.timetable_id
+      JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
+      JOIN subjects sub ON sub.id = t.subject_id
+      LEFT JOIN users orig ON orig.id = s.original_teacher_id
+      JOIN users rep ON rep.id = s.substitute_teacher_id
+      ORDER BY s.sub_date DESC, s.id DESC
+    `).catch(() => [])
+    byTeacher = await pgAll(`SELECT u.full_name AS name, COUNT(t.id)::int AS count FROM timetables t JOIN users u ON u.id = t.teacher_user_id GROUP BY u.id, u.full_name ORDER BY count DESC`).catch(() => [])
+    byClass = await pgAll(`SELECT st.label || '-' || d.name AS name, COUNT(t.id)::int AS count FROM timetables t JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id GROUP BY d.id, st.std_number, st.label, d.name ORDER BY st.std_number, d.name`).catch(() => [])
+    bySubject = await pgAll(`SELECT sub.name AS name, COUNT(t.id)::int AS count FROM timetables t JOIN subjects sub ON sub.id = t.subject_id GROUP BY sub.id, sub.name ORDER BY count DESC`).catch(() => [])
+    byDay = await pgAll(`SELECT day_of_week AS name, COUNT(*)::int AS count FROM timetables GROUP BY day_of_week`).catch(() => [])
+  } else {
+    slots = getAllSlots()
+    periods = db.prepare('SELECT * FROM timetable_periods WHERE is_break = 0 ORDER BY period_no, start_time').all()
+    maxLoad = Number(db.prepare("SELECT value FROM timetable_settings WHERE key = 'max_weekly_periods_per_teacher'").get()?.value || 30)
+    teachers = db.prepare(`SELECT u.id, u.full_name, u.email FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name IN ('Teacher', 'Admin') AND u.is_active = 1 ORDER BY u.full_name`).all()
+    rooms = db.prepare('SELECT id, name, capacity FROM rooms ORDER BY name').all()
+    substitutions = db.prepare(`
+      SELECT s.sub_date, t.day_of_week, t.start_time, t.end_time,
+             st.label || '-' || d.name AS class_label, sub.name AS subject_name,
+             orig.full_name AS original_teacher_name, rep.full_name AS substitute_teacher_name,
+             s.reason, s.status
+      FROM timetable_substitutions s
+      JOIN timetables t ON t.id = s.timetable_id
+      JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
+      JOIN subjects sub ON sub.id = t.subject_id
+      LEFT JOIN users orig ON orig.id = s.original_teacher_id
+      JOIN users rep ON rep.id = s.substitute_teacher_id
+      ORDER BY s.sub_date DESC, s.id DESC
+    `).all()
+    byTeacher = db.prepare(`SELECT u.full_name AS name, COUNT(t.id) AS count FROM timetables t JOIN users u ON u.id = t.teacher_user_id GROUP BY u.id ORDER BY count DESC`).all()
+    byClass = db.prepare(`SELECT st.label || '-' || d.name AS name, COUNT(t.id) AS count FROM timetables t JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id GROUP BY d.id ORDER BY st.std_number, d.name`).all()
+    bySubject = db.prepare(`SELECT sub.name AS name, COUNT(t.id) AS count FROM timetables t JOIN subjects sub ON sub.id = t.subject_id GROUP BY sub.id ORDER BY count DESC`).all()
+    byDay = db.prepare(`SELECT day_of_week AS name, COUNT(*) AS count FROM timetables GROUP BY day_of_week`).all()
+  }
   const totalWeeklyPeriods = DAYS.length * periods.length
-  const maxLoad = Number(db.prepare("SELECT value FROM timetable_settings WHERE key = 'max_weekly_periods_per_teacher'").get()?.value || 30)
-
-  const teachers = db.prepare(`
-    SELECT u.id, u.full_name, u.email
-    FROM users u JOIN roles r ON r.id = u.role_id
-    WHERE r.name IN ('Teacher', 'Admin') AND u.is_active = 1
-    ORDER BY u.full_name
-  `).all()
-  const rooms = db.prepare('SELECT id, name, capacity FROM rooms ORDER BY name').all()
 
   const toMin = (t) => {
     const [h, m] = String(t || '0:0').split(':').map(Number)
@@ -1382,7 +1613,7 @@ router.get('/reports', requireRole('Admin', 'Teacher'), (_req, res) => {
 
   // Workload & Free-period reports
   const workload = teachers.map((t) => {
-    const tSlots = slots.filter((s) => s.teacher_user_id === t.id)
+    const tSlots = slots.filter((s) => Number(s.teacher_user_id) === Number(t.id))
     const mins = tSlots.reduce((sum, s) => sum + Math.max(0, toMin(s.end_time) - toMin(s.start_time)), 0)
     return {
       teacher_id: t.id,
@@ -1397,7 +1628,7 @@ router.get('/reports', requireRole('Admin', 'Teacher'), (_req, res) => {
 
   // Classroom utilisation report
   const roomUtilisation = rooms.map((rm) => {
-    const used = slots.filter((s) => s.room_id === rm.id).length
+    const used = slots.filter((s) => Number(s.room_id) === Number(rm.id)).length
     const pct = totalWeeklyPeriods > 0 ? Math.round((used / totalWeeklyPeriods) * 100) : 0
     return {
       room_id: rm.id,
@@ -1409,23 +1640,6 @@ router.get('/reports', requireRole('Admin', 'Teacher'), (_req, res) => {
     }
   })
 
-  // Substitution report
-  const substitutions = db.prepare(`
-    SELECT s.sub_date, t.day_of_week, t.start_time, t.end_time,
-           st.label || '-' || d.name AS class_label,
-           sub.name AS subject_name,
-           orig.full_name AS original_teacher_name,
-           rep.full_name AS substitute_teacher_name,
-           s.reason, s.status
-    FROM timetable_substitutions s
-    JOIN timetables t ON t.id = s.timetable_id
-    JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
-    JOIN subjects sub ON sub.id = t.subject_id
-    LEFT JOIN users orig ON orig.id = s.original_teacher_id
-    JOIN users rep ON rep.id = s.substitute_teacher_id
-    ORDER BY s.sub_date DESC, s.id DESC
-  `).all()
-
   // Live conflict report
   const conflicts = []
   for (let i = 0; i < slots.length; i++) {
@@ -1434,34 +1648,13 @@ router.get('/reports', requireRole('Admin', 'Teacher'), (_req, res) => {
       const b = slots[j]
       if (a.day_of_week !== b.day_of_week) continue
       if (a.end_time <= b.start_time || a.start_time >= b.end_time) continue
-      if (a.teacher_user_id === b.teacher_user_id) {
+      if (Number(a.teacher_user_id) === Number(b.teacher_user_id)) {
         conflicts.push({ type: 'Teacher Clash', day: a.day_of_week, detail: `${a.teacher_name}: ${a.class_label} (${a.start_time}–${a.end_time}) vs ${b.class_label} (${b.start_time}–${b.end_time})` })
-      } else if (a.room_id && a.room_id === b.room_id) {
+      } else if (a.room_id && Number(a.room_id) === Number(b.room_id)) {
         conflicts.push({ type: 'Room Clash', day: a.day_of_week, detail: `${a.room_name}: ${a.class_label} (${a.start_time}–${a.end_time}) vs ${b.class_label} (${b.start_time}–${b.end_time})` })
       }
     }
   }
-
-  const byTeacher = db.prepare(`
-    SELECT u.full_name AS name, COUNT(t.id) AS count
-    FROM timetables t JOIN users u ON u.id = t.teacher_user_id
-    GROUP BY u.id ORDER BY count DESC
-  `).all()
-  const byClass = db.prepare(`
-    SELECT st.label || '-' || d.name AS name, COUNT(t.id) AS count
-    FROM timetables t JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
-    GROUP BY d.id ORDER BY st.std_number, d.name
-  `).all()
-  const bySubject = db.prepare(`
-    SELECT sub.name AS name, COUNT(t.id) AS count
-    FROM timetables t JOIN subjects sub ON sub.id = t.subject_id
-    GROUP BY sub.id ORDER BY count DESC
-  `).all()
-  const byDay = db.prepare(`
-    SELECT day_of_week AS name, COUNT(*) AS count
-    FROM timetables
-    GROUP BY day_of_week
-  `).all()
 
   return res.json({
     total_weekly_periods: totalWeeklyPeriods,
