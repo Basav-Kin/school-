@@ -349,9 +349,38 @@ router.post('/', async (req, res) => {
 })
 
 // Full profile for a single staff member
-router.get('/:id/profile', (req, res) => {
+router.get('/:id/profile', async (req, res) => {
   const uid = Number(req.params.id)
   if (!Number.isInteger(uid)) return res.status(400).json({ error: 'Invalid staff id.' })
+  if (isPgConfigured()) {
+    const u = await pgGet(`
+      SELECT u.id, u.full_name, u.email, u.phone, u.is_active, r.name AS role_name,
+             COALESCE(sp.staff_category, CASE WHEN r.name = 'Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) AS staff_category,
+             COALESCE(dep.name, '') AS department,
+             COALESCE(dg.name, r.name) AS designation,
+             COALESCE(sp.employee_id, u.employee_id, '') AS employee_id,
+             COALESCE(sp.qualification, '') AS qualification,
+             COALESCE(sp.joining_date::text, '') AS joining_date,
+             COALESCE(sp.monthly_salary, 0) AS monthly_salary
+      FROM users u JOIN roles r ON r.id = u.role_id
+      LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+      LEFT JOIN departments dep ON dep.id = COALESCE(sp.department_id, u.department_id)
+      LEFT JOIN designations dg ON dg.id = COALESCE(sp.designation_id, u.designation_id)
+      WHERE u.id = $1
+    `, [uid]).catch(() => null)
+    if (!u) return res.status(404).json({ error: 'Staff member not found.' })
+    const responsibilities = await pgAll('SELECT * FROM staff_responsibilities WHERE staff_user_id = $1 ORDER BY id DESC', [uid]).catch(() => [])
+    const appraisals = await pgAll('SELECT * FROM staff_appraisals WHERE staff_user_id = $1 ORDER BY id DESC', [uid]).catch(() => [])
+    const certificates = await pgAll('SELECT * FROM staff_certificates WHERE staff_user_id = $1 ORDER BY id DESC', [uid]).catch(() => [])
+    const attendance = await pgAll('SELECT * FROM staff_attendance WHERE staff_user_id = $1 ORDER BY date DESC LIMIT 20', [uid]).catch(() => [])
+    const leaves = await pgAll('SELECT * FROM staff_leaves WHERE staff_user_id = $1 ORDER BY id DESC LIMIT 10', [uid]).catch(() => [])
+    const timetable = await pgAll(`
+      SELECT t.id, t.day_of_week, t.start_time, t.end_time, sub.name AS subject, st.label || '-' || d.name AS class_label
+      FROM timetables t JOIN subjects sub ON sub.id = t.subject_id JOIN divisions d ON d.id = t.division_id JOIN standards st ON st.id = d.standard_id
+      WHERE t.teacher_user_id = $1 ORDER BY t.day_of_week, t.start_time
+    `, [uid]).catch(() => [])
+    return res.json({ profile: u, responsibilities, appraisals, certificates, attendance, leaves, timetable })
+  }
   const u = db.prepare(`
     SELECT u.id, u.full_name, u.email, u.phone, u.is_active, r.name AS role_name,
            COALESCE(sp.staff_category, CASE WHEN r.name = 'Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) AS staff_category,
@@ -1190,13 +1219,21 @@ router.get('/certificates', async (_req, res) => {
   return res.json({ certificates: rows })
 })
 
-router.post('/certificates', (req, res) => {
+router.post('/certificates', async (req, res) => {
   const uid = Number(req.body?.staff_user_id)
   const certType = String(req.body?.cert_type || 'Experience Certificate').trim().slice(0, 60)
   const issuedDate = String(req.body?.issued_date || new Date().toISOString().slice(0, 10))
   const notes = String(req.body?.notes || '').trim().slice(0, 300)
   if (!Number.isInteger(uid)) return res.status(400).json({ error: 'Select a staff member.' })
   const certNo = `SC-${Date.now().toString().slice(-6)}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`
+  if (isPgConfigured()) {
+    const r = await pgGet(
+      'INSERT INTO staff_certificates (staff_user_id, cert_type, cert_no, issued_date, notes, issued_by) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id',
+      [uid, certType, certNo, issuedDate, notes, req.user.id]
+    )
+    logAudit(req.user.id, 'STAFF_CERT_ISSUE', 'staff_certificates', r?.id, `${certType} ${certNo}`)
+    return res.status(201).json({ id: r?.id, cert_no: certNo })
+  }
   const r = db.prepare(`
     INSERT INTO staff_certificates (staff_user_id, cert_type, cert_no, issued_date, notes, issued_by)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -1206,7 +1243,23 @@ router.post('/certificates', (req, res) => {
 })
 
 // Staff Reports
-router.get('/reports', (_req, res) => {
+router.get('/reports', async (_req, res) => {
+  if (isPgConfigured()) {
+    const totalStaff = Number((await pgGet("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name IN ('Teacher','Admin') AND COALESCE(u.is_root_admin, FALSE) = FALSE").catch(() => null))?.c || 0)
+    const teachingCount = Number((await pgGet("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN staff_profiles sp ON sp.user_id = u.id WHERE r.name IN ('Teacher','Admin') AND COALESCE(u.is_root_admin, FALSE) = FALSE AND COALESCE(sp.staff_category, CASE WHEN r.name='Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) = 'Teaching'").catch(() => null))?.c || 0)
+    const pendingLeaves = Number((await pgGet("SELECT COUNT(*) AS c FROM staff_leaves WHERE status = 'Pending'").catch(() => null))?.c || 0)
+    const totalPayrollPaid = Number((await pgGet("SELECT COALESCE(SUM(net_salary), 0) AS s FROM staff_payroll_slips WHERE status = 'Paid'").catch(() => null))?.s || 0)
+    const totalPayrollPending = Number((await pgGet("SELECT COALESCE(SUM(net_salary), 0) AS s FROM staff_payroll_slips WHERE status = 'Pending'").catch(() => null))?.s || 0)
+    const avgRating = Number((await pgGet('SELECT COALESCE(ROUND(AVG(rating)::numeric, 1), 0) AS r FROM staff_appraisals').catch(() => null))?.r || 0)
+    const deptCount = Number((await pgGet('SELECT COUNT(*) AS c FROM staff_departments').catch(() => null))?.c || 0)
+    return res.json({
+      reports: {
+        total_staff: totalStaff, teaching_staff: teachingCount, non_teaching_staff: Math.max(0, totalStaff - teachingCount),
+        pending_leaves: pendingLeaves, payroll_paid: totalPayrollPaid, payroll_pending: totalPayrollPending,
+        avg_appraisal_rating: avgRating, departments: deptCount,
+      },
+    })
+  }
   const totalStaff = db.prepare("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name IN ('Teacher','Admin') AND COALESCE(u.is_root_admin,0)=0").get().c
   const teachingCount = db.prepare("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id LEFT JOIN staff_profiles sp ON sp.user_id = u.id WHERE r.name IN ('Teacher','Admin') AND COALESCE(u.is_root_admin,0)=0 AND COALESCE(sp.staff_category, CASE WHEN r.name='Teacher' THEN 'Teaching' ELSE 'Non-Teaching' END) = 'Teaching'").get().c
   const nonTeachingCount = totalStaff - teachingCount
@@ -1230,14 +1283,16 @@ router.get('/reports', (_req, res) => {
 })
 
 // Staff Settings
-router.get('/settings', (_req, res) => {
-  const rows = db.prepare('SELECT key, value FROM staff_settings ORDER BY key').all()
+router.get('/settings', async (_req, res) => {
+  const rows = isPgConfigured()
+    ? await pgAll('SELECT key, value FROM staff_settings ORDER BY key').catch(() => [])
+    : db.prepare('SELECT key, value FROM staff_settings ORDER BY key').all()
   const settings = {}
   for (const r of rows) settings[r.key] = r.value
   return res.json({ settings })
 })
 
-router.put('/settings', (req, res) => {
+router.put('/settings', async (req, res) => {
   const allowed = new Set([
     'annual_leave_quota',
     'casual_leave_quota',
@@ -1249,6 +1304,21 @@ router.put('/settings', (req, res) => {
     'biometric_mode',
   ])
   const input = req.body?.settings || req.body || {}
+  if (isPgConfigured()) {
+    for (const [k, v] of Object.entries(input)) {
+      if (!allowed.has(k)) continue
+      await pgQuery(
+        `INSERT INTO staff_settings (key, value, updated_at) VALUES ($1, $2, NOW()::TEXT)
+         ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()::TEXT`,
+        [k, String(v).slice(0, 40)]
+      )
+    }
+    logAudit(req.user.id, 'STAFF_SETTINGS_UPDATE', 'staff_settings', null, JSON.stringify(input))
+    const rows = await pgAll('SELECT key, value FROM staff_settings ORDER BY key').catch(() => [])
+    const settings = {}
+    for (const r of rows) settings[r.key] = r.value
+    return res.json({ ok: true, settings })
+  }
   const upsert = db.prepare(`
     INSERT INTO staff_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')

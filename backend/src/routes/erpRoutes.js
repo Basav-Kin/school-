@@ -254,11 +254,51 @@ router.get('/students', async (req, res) => {
 })
 
 // Bulk Student Import via CSV (Admin only)
-router.post('/students/import-csv', requireRole('Admin'), requireAdminModule('students', 'add'), (req, res) => {
+router.post('/students/import-csv', requireRole('Admin'), requireAdminModule('students', 'add'), async (req, res) => {
   const csv = String(req.body?.csv || '').trim()
   if (!csv) return res.status(400).json({ error: 'CSV content is required.' })
   const lines = csv.split(/\r?\n/).map((l) => l.trim()).filter(Boolean)
   if (lines.length < 2) return res.status(400).json({ error: 'Provide header row + at least 1 student row.' })
+
+  if (isPgConfigured()) {
+    const ayId = (await pgGet('SELECT id FROM academic_years WHERE is_active = 1 LIMIT 1').catch(() => null))?.id
+    const langEn = (await pgGet("SELECT id FROM languages WHERE code = 'en'").catch(() => null))?.id
+    const medEng = (await pgGet("SELECT id FROM mediums WHERE name = 'English'").catch(() => null))?.id
+    const strGen = (await pgGet("SELECT id FROM streams WHERE name = 'General'").catch(() => null))?.id
+    let imported = 0
+    const errors = []
+    for (let i = 1; i < lines.length; i++) {
+      const [regNo, fullName, dob, stdStr, divName] = lines[i].split(',').map((c) => c.trim())
+      if (!regNo || !fullName || !dob || !stdStr) {
+        errors.push(`Row ${i + 1}: missing required fields`)
+        continue
+      }
+      const div = await pgGet(
+        'SELECT d.id FROM divisions d JOIN standards s ON s.id = d.standard_id WHERE s.std_number = $1 AND d.name = $2',
+        [Number(stdStr), divName || 'A']
+      ).catch(() => null)
+      if (!div) {
+        errors.push(`Row ${i + 1}: division ${stdStr}-${divName || 'A'} not found`)
+        continue
+      }
+      try {
+        const r = await pgGet(
+          `INSERT INTO students (reg_no, full_name, dob, admission_date, preferred_language_id, medium_id, stream_id)
+           VALUES ($1, $2, $3, CURRENT_DATE, $4, $5, $6) RETURNING id`,
+          [regNo, fullName, dob, langEn, medEng, strGen]
+        )
+        await pgQuery(
+          'INSERT INTO student_enrollments (student_id, academic_year_id, division_id) VALUES ($1, $2, $3)',
+          [r.id, ayId, div.id]
+        )
+        imported++
+      } catch {
+        errors.push(`Row ${i + 1}: duplicate registration number ${regNo}`)
+      }
+    }
+    logAudit(req.user.id, 'BULK_STUDENT_IMPORT', 'students', null, `imported=${imported}`)
+    return res.json({ imported, errors })
+  }
 
   const ayId = db.prepare('SELECT id FROM academic_years WHERE is_active = 1 LIMIT 1').get()?.id
   const langEn = db.prepare("SELECT id FROM languages WHERE code = 'en'").get().id
