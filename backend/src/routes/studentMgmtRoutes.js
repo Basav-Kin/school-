@@ -717,7 +717,7 @@ router.post('/assign-class', requireModulePermission('Students', 'edit'), async 
   }
   if (isPgConfigured()) {
     const cur = await pgGet("SELECT * FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [studentId])
-    const activeYearId = cur?.academic_year_id || (await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
+    const activeYearId = cur?.academic_year_id || (await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
     if (cur) {
       await pgQuery('UPDATE student_enrollments SET division_id = $1, roll_no = COALESCE($2, roll_no) WHERE id = $3', [divisionId, rollNo, cur.id])
     } else {

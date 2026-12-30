@@ -277,7 +277,7 @@ router.post('/students/import-csv', requireRole('Admin'), requireAdminModule('st
   if (lines.length < 2) return res.status(400).json({ error: 'Provide header row + at least 1 student row.' })
 
   if (isPgConfigured()) {
-    const ayId = (await pgGet('SELECT id FROM academic_years WHERE is_active = 1 LIMIT 1').catch(() => null))?.id
+    const ayId = (await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE LIMIT 1').catch(() => null))?.id
     const langEn = (await pgGet("SELECT id FROM languages WHERE code = 'en'").catch(() => null))?.id
     const medEng = (await pgGet("SELECT id FROM mediums WHERE name = 'English'").catch(() => null))?.id
     const strGen = (await pgGet("SELECT id FROM streams WHERE name = 'General'").catch(() => null))?.id

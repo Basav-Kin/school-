@@ -91,7 +91,7 @@ router.get('/todays-overview', async (req, res) => {
   const responsibility = String(req.query.responsibility || 'all') // all | class | subject
 
   if (isPgConfigured()) {
-    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
+    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
     const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
     const dayName = dayNames[new Date(`${date}T00:00:00Z`).getUTCDay()]
     const nowTime = new Date().toTimeString().slice(0, 5)
@@ -455,7 +455,7 @@ router.get('/dashboard', async (req, res) => {
   const dayNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
   const todayName = dayNames[new Date().getDay()]
   if (isPgConfigured()) {
-    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
+    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
     const subject_assignments = await pgAll(`
       SELECT ta.id, ta.division_id, ta.subject_id, st.label || '-' || d.name AS class_label, sub.name AS subject_name,
              (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = ta.division_id AND se.status = 'Active') AS student_count
@@ -940,7 +940,7 @@ router.post('/syllabus/toggle', async (req, res) => {
   const isCompleted = req.body?.status === 'Completed' ? 1 : 0
   if (!Number.isInteger(chapterId)) return res.status(400).json({ error: 'Invalid chapter_id.' })
   if (isPgConfigured()) {
-    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
+    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
     const existing = await pgGet('SELECT id FROM syllabus_progress WHERE chapter_id = $1 LIMIT 1', [chapterId])
     if (existing) {
       await pgRun(
@@ -1794,7 +1794,7 @@ router.get('/homework/reports', async (req, res) => {
       FROM homework h JOIN subjects sub ON sub.id = h.subject_id
       WHERE h.teacher_user_id = $1 GROUP BY h.subject_id, sub.name
     `, [tid]).catch(() => [])
-    const activeYear = (await pgGet('SELECT name FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.name || '2026-27'
+    const activeYear = (await pgGet('SELECT name FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1').catch(() => null))?.name || '2026-27'
     return res.json({
       school_name: 'School ERP', academic_year: activeYear,
       generated_at: new Date().toISOString().replace('T', ' ').slice(0, 19),

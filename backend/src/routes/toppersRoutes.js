@@ -275,7 +275,7 @@ router.post('/admin/calculate', async (req, res) => {
   if (isPgConfigured()) {
     const settings = await getSettingsPg()
     const minPct = Number(settings.min_percentage || 60)
-    const activeYearId = (await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
+    const activeYearId = (await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
     const totals = await pgAll(`
       SELECT em.student_id, MAX(se.division_id) AS division_id,
              SUM(em.marks_obtained) AS total_marks, SUM(em.max_marks) AS max_marks,

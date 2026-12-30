@@ -25,10 +25,10 @@ CREATE TABLE IF NOT EXISTS "abacus_levels" (
 
 CREATE TABLE IF NOT EXISTS "academic_years" (
   "id" BIGSERIAL PRIMARY KEY,
-  "name" TEXT NOT NULL,
+  "name" TEXT UNIQUE NOT NULL,
   "start_date" TEXT NOT NULL,
   "end_date" TEXT NOT NULL,
-  "is_active" INTEGER NOT NULL DEFAULT 0
+  "is_active" BOOLEAN NOT NULL DEFAULT FALSE
 );
 
 CREATE TABLE IF NOT EXISTS "account_invitations" (
@@ -1325,7 +1325,7 @@ CREATE TABLE IF NOT EXISTS "transport_vehicles" (
 CREATE TABLE IF NOT EXISTS "user_mfa" (
   "user_id" BIGSERIAL PRIMARY KEY,
   "totp_secret" TEXT,
-  "is_enabled" INTEGER NOT NULL DEFAULT 0,
+  "is_enabled" BOOLEAN NOT NULL DEFAULT FALSE,
   "recovery_codes_json" TEXT NOT NULL DEFAULT '[]',
   "enabled_at" TEXT,
   "updated_at" TEXT NOT NULL DEFAULT (NOW()::TEXT)
@@ -1372,7 +1372,7 @@ CREATE TABLE IF NOT EXISTS "users" (
   "suspended_at" TEXT,
   "archived_at" TEXT,
   "role_template_id" INTEGER,
-  "two_factor_enabled" INTEGER NOT NULL DEFAULT 0,
+  "two_factor_enabled" BOOLEAN NOT NULL DEFAULT FALSE,
   "school_id" INTEGER NOT NULL DEFAULT 1,
   "department_id" INTEGER,
   "designation_id" INTEGER

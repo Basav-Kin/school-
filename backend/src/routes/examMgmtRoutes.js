@@ -250,7 +250,7 @@ router.post('/exams', requireRole('Admin'), async (req, res) => {
     return res.status(400).json({ error: 'Exam name, type, and start date are required.' })
   }
   if (isPgConfigured()) {
-    const ayId = Number(academic_year_id) || (await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
+    const ayId = Number(academic_year_id) || (await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
     const r = await pgGet(
       'INSERT INTO exams (academic_year_id, exam_type_id, name, start_date) VALUES ($1, $2, $3, $4) RETURNING id',
       [ayId, Number(exam_type_id), String(name).trim(), String(start_date).trim()]
