@@ -108,8 +108,12 @@ try {
       const vals = cols.map((c) => {
         const v = row[c]
         if (v === null || v === undefined) return null
-        if (pgTypeMap.get(`${name}.${c}`) === 'boolean') {
+        const pgType = pgTypeMap.get(`${name}.${c}`) || ''
+        if (pgType === 'boolean') {
           return v === 1 || v === true || v === '1' || v === 'true'
+        }
+        if ((pgType === 'date' || pgType.startsWith('timestamp')) && String(v).trim() === '') {
+          return null
         }
         return v
       })
