@@ -6,6 +6,7 @@ import { hashPassword, logAudit, requireAuth, requireRole } from '../auth.js'
 import { hasModuleAction, isRootAdminUser } from '../rootAdmin.js'
 
 export function initStaffModule() {
+  if (isPgConfigured()) return
   const cols = db.prepare('PRAGMA table_info(staff_profiles)').all().map((c) => c.name)
   if (!cols.includes('staff_category')) {
     db.exec("ALTER TABLE staff_profiles ADD COLUMN staff_category TEXT NOT NULL DEFAULT 'Teaching';")
@@ -189,6 +190,30 @@ function computeShiftMetrics(checkIn, checkOut, breakMinutes) {
   const endM = toMinutes(cfg.shift_end_time) ?? 960
   const brk = Math.max(0, Math.min(240, Number(breakMinutes) || 0))
 
+  const isLate = inM !== null && inM > startM + cfg.late_grace_minutes ? 1 : 0
+  const isEarly = outM !== null && outM < endM ? 1 : 0
+  const workingMinutes = inM !== null && outM !== null ? Math.max(0, outM - inM - brk) : 0
+  return { isLate, isEarly, workingMinutes, breakMinutes: brk, cfg }
+}
+
+async function getShiftConfigPg() {
+  const rows = await pgAll('SELECT key, value FROM staff_settings').catch(() => [])
+  const map = new Map(rows.map((r) => [r.key, r.value]))
+  return {
+    shift_start_time: map.get('shift_start_time') || '09:00',
+    shift_end_time: map.get('shift_end_time') || '16:00',
+    late_grace_minutes: Number(map.get('late_grace_minutes') || '10') || 10,
+    biometric_mode: map.get('biometric_mode') || 'standby',
+  }
+}
+
+async function computeShiftMetricsPg(checkIn, checkOut, breakMinutes) {
+  const cfg = await getShiftConfigPg()
+  const inM = toMinutes(checkIn)
+  const outM = toMinutes(checkOut)
+  const startM = toMinutes(cfg.shift_start_time) ?? 540
+  const endM = toMinutes(cfg.shift_end_time) ?? 960
+  const brk = Math.max(0, Math.min(240, Number(breakMinutes) || 0))
   const isLate = inM !== null && inM > startM + cfg.late_grace_minutes ? 1 : 0
   const isEarly = outM !== null && outM < endM ? 1 : 0
   const workingMinutes = inM !== null && outM !== null ? Math.max(0, outM - inM - brk) : 0
@@ -776,10 +801,38 @@ router.post('/attendance/bulk', async (req, res) => {
 })
 
 // Check-In & Check-Out log for a date (live working hours, late/early detection, missing checkout alerts)
-router.get('/attendance/checkin-log', (req, res) => {
+router.get('/attendance/checkin-log', async (req, res) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
     ? String(req.query.date)
     : new Date().toISOString().slice(0, 10)
+  if (isPgConfigured()) {
+    const cfg = await getShiftConfigPg()
+    const rows = (await pgAll(`
+      SELECT u.id AS staff_user_id, u.full_name, u.email,
+             COALESCE(sp.employee_id, u.employee_id, '') AS employee_id,
+             COALESCE(dep.name, 'Academics') AS department,
+             COALESCE(sa.status, '') AS status,
+             COALESCE(sa.check_in_time, '') AS check_in_time,
+             COALESCE(sa.check_out_time, '') AS check_out_time,
+             COALESCE(sa.break_minutes, 0) AS break_minutes,
+             COALESCE(sa.working_minutes, 0) AS working_minutes,
+             COALESCE(sa.is_late_arrival, 0) AS is_late_arrival,
+             COALESCE(sa.is_early_departure, 0) AS is_early_departure,
+             COALESCE(sa.source, 'Manual') AS source
+      FROM users u
+      JOIN roles r ON r.id = u.role_id
+      LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+      LEFT JOIN departments dep ON dep.id = COALESCE(sp.department_id, u.department_id)
+      LEFT JOIN staff_attendance sa ON sa.staff_user_id = u.id AND sa.date::text = $1
+      WHERE r.name IN ('Teacher', 'Admin') AND COALESCE(u.is_root_admin, FALSE) = FALSE AND u.is_active = TRUE
+      ORDER BY u.full_name
+    `, [date]).catch(() => [])).map((r) => ({
+      ...r,
+      missing_checkout: Boolean(r.check_in_time && !r.check_out_time),
+      working_hours_label: r.working_minutes > 0 ? `${Math.floor(r.working_minutes / 60)}h ${r.working_minutes % 60}m` : '—',
+    }))
+    return res.json({ date, config: cfg, missing_checkouts: rows.filter((r) => r.missing_checkout).length, rows })
+  }
   const cfg = getShiftConfig()
   const rows = db.prepare(`
     SELECT u.id AS staff_user_id, u.full_name, u.email,
@@ -812,7 +865,7 @@ router.get('/attendance/checkin-log', (req, res) => {
 })
 
 // Save Check-In / Check-Out / Break duration (auto-computes working hours, late arrival, early departure)
-router.post('/attendance/checkin', (req, res) => {
+router.post('/attendance/checkin', async (req, res) => {
   const uid = Number(req.body?.staff_user_id)
   const date = String(req.body?.date || new Date().toISOString().slice(0, 10)).trim()
   const checkIn = String(req.body?.check_in_time || '').trim()
@@ -821,6 +874,28 @@ router.post('/attendance/checkin', (req, res) => {
 
   if (!Number.isInteger(uid) || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
     return res.status(400).json({ error: 'Valid staff member and date required.' })
+  }
+  if (isPgConfigured()) {
+    const m = await computeShiftMetricsPg(checkIn, checkOut, breakMins)
+    const status = m.isLate ? 'Late' : 'Present'
+    await pgQuery(`
+      INSERT INTO staff_attendance (
+        staff_user_id, date, status, check_in_time, check_out_time,
+        break_minutes, working_minutes, is_late_arrival, is_early_departure, source, marked_by
+      )
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Manual', $10)
+      ON CONFLICT(staff_user_id, date) DO UPDATE SET
+        status = CASE WHEN staff_attendance.status = 'On Leave' THEN staff_attendance.status ELSE EXCLUDED.status END,
+        check_in_time = EXCLUDED.check_in_time, check_out_time = EXCLUDED.check_out_time,
+        break_minutes = EXCLUDED.break_minutes, working_minutes = EXCLUDED.working_minutes,
+        is_late_arrival = EXCLUDED.is_late_arrival, is_early_departure = EXCLUDED.is_early_departure,
+        source = 'Manual', marked_by = EXCLUDED.marked_by
+    `, [uid, date, status, checkIn, checkOut, m.breakMinutes, m.workingMinutes, m.isLate, m.isEarly, req.user.id])
+    logAudit(req.user.id, 'STAFF_CHECKIN_RECORD', 'staff_attendance', uid, `${date} in=${checkIn} out=${checkOut} mins=${m.workingMinutes}`)
+    return res.json({
+      ok: true, working_minutes: m.workingMinutes, is_late_arrival: m.isLate === 1,
+      is_early_departure: m.isEarly === 1, missing_checkout: Boolean(checkIn && !checkOut),
+    })
   }
   const m = computeShiftMetrics(checkIn, checkOut, breakMins)
   const status = m.isLate ? 'Late' : 'Present'
@@ -854,13 +929,33 @@ router.post('/attendance/checkin', (req, res) => {
 })
 
 // Biometric device webhook endpoint (ready to connect when hardware is enabled)
-router.post('/biometric/punch', (req, res) => {
+router.post('/biometric/punch', async (req, res) => {
   const empId = String(req.body?.employee_id || '').trim()
   const date = String(req.body?.date || new Date().toISOString().slice(0, 10)).trim()
   const time = String(req.body?.time || '').trim()
   const punchType = String(req.body?.punch_type || 'IN').toUpperCase()
   if (!empId || !/^\d{2}:\d{2}$/.test(time)) {
     return res.status(400).json({ error: 'employee_id and time (HH:MM) required.' })
+  }
+  if (isPgConfigured()) {
+    const sp = await pgGet('SELECT user_id FROM staff_profiles WHERE employee_id = $1', [empId])
+    if (!sp) return res.status(404).json({ error: `Employee ID ${empId} not found.` })
+    const cur = await pgGet('SELECT check_in_time, check_out_time, break_minutes FROM staff_attendance WHERE staff_user_id = $1 AND date::text = $2', [sp.user_id, date])
+    const checkIn = punchType === 'IN' ? time : (cur?.check_in_time || '')
+    const checkOut = punchType === 'OUT' ? time : (cur?.check_out_time || '')
+    const m = await computeShiftMetricsPg(checkIn, checkOut, cur?.break_minutes || 0)
+    await pgQuery(`
+      INSERT INTO staff_attendance (
+        staff_user_id, date, status, check_in_time, check_out_time,
+        break_minutes, working_minutes, is_late_arrival, is_early_departure, source, marked_by
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Biometric', $10)
+      ON CONFLICT(staff_user_id, date) DO UPDATE SET
+        check_in_time = EXCLUDED.check_in_time, check_out_time = EXCLUDED.check_out_time,
+        working_minutes = EXCLUDED.working_minutes, is_late_arrival = EXCLUDED.is_late_arrival,
+        is_early_departure = EXCLUDED.is_early_departure, source = 'Biometric'
+    `, [sp.user_id, date, m.isLate ? 'Late' : 'Present', checkIn, checkOut, m.breakMinutes, m.workingMinutes, m.isLate, m.isEarly, req.user.id])
+    logAudit(req.user.id, 'STAFF_BIOMETRIC_PUNCH', 'staff_attendance', sp.user_id, `${date} ${punchType} ${time}`)
+    return res.json({ ok: true, mode: 'biometric_webhook_ready', employee_id: empId, punch_type: punchType, time, working_minutes: m.workingMinutes })
   }
   const sp = db.prepare('SELECT user_id FROM staff_profiles WHERE employee_id = ?').get(empId)
   if (!sp) return res.status(404).json({ error: `Employee ID ${empId} not found.` })
@@ -890,20 +985,44 @@ router.post('/biometric/punch', (req, res) => {
 })
 
 // Staff Attendance Corrections (NEVER silently overwrite — original snapshot always preserved!)
-router.get('/attendance/corrections', (_req, res) => {
-  const rows = db.prepare(`
-    SELECT c.*,
-           u.full_name AS staff_name,
-           req.full_name AS requested_by_name,
-           rev.full_name AS reviewed_by_name
-    FROM staff_attendance_corrections c
-    JOIN users u ON u.id = c.staff_user_id
-    LEFT JOIN users req ON req.id = c.requested_by
-    LEFT JOIN users rev ON rev.id = c.reviewed_by
-    ORDER BY c.id DESC
-  `).all()
+router.get('/attendance/corrections', async (_req, res) => {
+  const rows = isPgConfigured()
+    ? await pgAll(`
+        SELECT c.*, u.full_name AS staff_name, req.full_name AS requested_by_name, rev.full_name AS reviewed_by_name
+        FROM staff_attendance_corrections c
+        JOIN users u ON u.id = c.staff_user_id
+        LEFT JOIN users req ON req.id = c.requested_by
+        LEFT JOIN users rev ON rev.id = c.reviewed_by
+        ORDER BY c.id DESC
+      `).catch(() => [])
+    : db.prepare(`
+        SELECT c.*,
+               u.full_name AS staff_name,
+               req.full_name AS requested_by_name,
+               rev.full_name AS reviewed_by_name
+        FROM staff_attendance_corrections c
+        JOIN users u ON u.id = c.staff_user_id
+        LEFT JOIN users req ON req.id = c.requested_by
+        LEFT JOIN users rev ON rev.id = c.reviewed_by
+        ORDER BY c.id DESC
+      `).all()
   return res.json({ corrections: rows })
 })
+
+async function applyStaffCorrectionRowPg(corr, reviewerId) {
+  const m = await computeShiftMetricsPg(corr.new_check_in, corr.new_check_out, corr.new_break_minutes)
+  await pgQuery(`
+    INSERT INTO staff_attendance (
+      staff_user_id, date, status, check_in_time, check_out_time,
+      break_minutes, working_minutes, is_late_arrival, is_early_departure, source, marked_by
+    ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Manual', $10)
+    ON CONFLICT(staff_user_id, date) DO UPDATE SET
+      status = EXCLUDED.status, check_in_time = EXCLUDED.check_in_time, check_out_time = EXCLUDED.check_out_time,
+      break_minutes = EXCLUDED.break_minutes, working_minutes = EXCLUDED.working_minutes,
+      is_late_arrival = EXCLUDED.is_late_arrival, is_early_departure = EXCLUDED.is_early_departure,
+      marked_by = EXCLUDED.marked_by
+  `, [corr.staff_user_id, corr.date, normalizeAttStatus(corr.new_status), corr.new_check_in, corr.new_check_out, m.breakMinutes, m.workingMinutes, m.isLate, m.isEarly, reviewerId])
+}
 
 function applyStaffCorrectionRow(corr, reviewerId) {
   const m = computeShiftMetrics(corr.new_check_in, corr.new_check_out, corr.new_break_minutes)
@@ -936,7 +1055,7 @@ function applyStaffCorrectionRow(corr, reviewerId) {
   )
 }
 
-router.post('/attendance/corrections', (req, res) => {
+router.post('/attendance/corrections', async (req, res) => {
   const uid = Number(req.body?.staff_user_id)
   const date = String(req.body?.date || '').trim()
   const newStatus = String(req.body?.new_status || 'Present').trim()
@@ -947,6 +1066,31 @@ router.post('/attendance/corrections', (req, res) => {
 
   if (!Number.isInteger(uid) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || reason.length < 3) {
     return res.status(400).json({ error: 'Staff member, valid date, and correction reason (3+ chars) are required.' })
+  }
+
+  if (isPgConfigured()) {
+    const orig = await pgGet('SELECT status, check_in_time, check_out_time, break_minutes FROM staff_attendance WHERE staff_user_id = $1 AND date::text = $2', [uid, date]).catch(() => null)
+    const isRoot = req.user?.is_root_admin === true
+    const initialStatus = isRoot && req.body?.apply_now !== false ? 'Approved' : 'Pending'
+    const r = await pgGet(`
+      INSERT INTO staff_attendance_corrections (
+        staff_user_id, date, orig_status, orig_check_in, orig_check_out, orig_break_minutes,
+        new_status, new_check_in, new_check_out, new_break_minutes,
+        reason, status, requested_by, reviewed_by, reviewed_at
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15) RETURNING id
+    `, [
+      uid, date, orig?.status || 'Unmarked', orig?.check_in_time || '', orig?.check_out_time || '', orig?.break_minutes || 0,
+      newStatus, newCheckIn, newCheckOut, newBreak, reason, initialStatus, req.user.id,
+      initialStatus === 'Approved' ? req.user.id : null,
+      initialStatus === 'Approved' ? new Date().toISOString().replace('T', ' ').slice(0, 19) : null,
+    ])
+    const corrId = Number(r?.id)
+    if (initialStatus === 'Approved') {
+      const corr = await pgGet('SELECT * FROM staff_attendance_corrections WHERE id = $1', [corrId])
+      if (corr) await applyStaffCorrectionRowPg(corr, req.user.id)
+    }
+    logAudit(req.user.id, 'STAFF_ATTENDANCE_CORRECTION_SUBMIT', 'staff_attendance_corrections', corrId, `${date} ${orig?.status || 'Unmarked'} -> ${newStatus} (${initialStatus}) reason=${reason}`)
+    return res.status(201).json({ ok: true, id: corrId, status: initialStatus })
   }
 
   // Snapshot ORIGINAL record before any change
@@ -981,15 +1125,27 @@ router.post('/attendance/corrections', (req, res) => {
   return res.status(201).json({ ok: true, id: corrId, status: initialStatus })
 })
 
-router.patch('/attendance/corrections/:id', (req, res) => {
-  const isRoot = db.prepare('SELECT is_root_admin FROM users WHERE id = ?').get(req.user.id)?.is_root_admin === 1
-  if (!isRoot) {
-    return res.status(403).json({ error: 'Only the Root Admin can approve or reject staff attendance corrections.' })
-  }
+router.patch('/attendance/corrections/:id', async (req, res) => {
   const id = Number(req.params.id)
   const decision = String(req.body?.status || '')
   if (!['Approved', 'Rejected'].includes(decision)) {
     return res.status(400).json({ error: 'Status must be Approved or Rejected.' })
+  }
+  if (isPgConfigured()) {
+    if (req.user?.is_root_admin !== true) {
+      return res.status(403).json({ error: 'Only the Root Admin can approve or reject staff attendance corrections.' })
+    }
+    const corr = await pgGet('SELECT * FROM staff_attendance_corrections WHERE id = $1', [id])
+    if (!corr) return res.status(404).json({ error: 'Correction request not found.' })
+    if (corr.status !== 'Pending') return res.status(409).json({ error: 'Correction request already reviewed.' })
+    await pgQuery("UPDATE staff_attendance_corrections SET status = $1, reviewed_by = $2, reviewed_at = NOW()::TEXT WHERE id = $3", [decision, req.user.id, id])
+    if (decision === 'Approved') await applyStaffCorrectionRowPg(corr, req.user.id)
+    logAudit(req.user.id, 'STAFF_ATTENDANCE_CORRECTION_REVIEW', 'staff_attendance_corrections', id, `${decision} (${corr.date})`)
+    return res.json({ ok: true, status: decision })
+  }
+  const isRoot = db.prepare('SELECT is_root_admin FROM users WHERE id = ?').get(req.user.id)?.is_root_admin === 1
+  if (!isRoot) {
+    return res.status(403).json({ error: 'Only the Root Admin can approve or reject staff attendance corrections.' })
   }
   const corr = db.prepare('SELECT * FROM staff_attendance_corrections WHERE id = ?').get(id)
   if (!corr) return res.status(404).json({ error: 'Correction request not found.' })
