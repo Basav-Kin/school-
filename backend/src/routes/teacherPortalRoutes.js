@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { db } from '../db.js'
-import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery, pgRun } from '../pgDb.js'
 import {
   getTeacherDivisionIds,
   getTeacherDivisionIdsPg,
@@ -13,6 +13,7 @@ import {
 import { validatePasswordPolicy } from '../rootAdmin.js'
 
 export function initTeacherPortal() {
+  if (isPgConfigured()) return
   db.exec(`
     CREATE TABLE IF NOT EXISTS teacher_study_materials (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -669,28 +670,60 @@ router.post('/my-leaves', async (req, res) => {
 })
 
 // Chapters & Syllabus Progress
-router.get('/syllabus', (req, res) => {
+router.get('/syllabus', async (req, res) => {
   const subjectId = req.query.subject_id ? Number(req.query.subject_id) : null
-  const chapters = db.prepare(`
-    SELECT c.id, c.title, c.subject_id, sub.name AS subject_name,
-           c.standard_id, st.label AS standard_label,
-           CASE WHEN COALESCE(sp.is_completed, 0) = 1 THEN 'Completed' ELSE 'Not Started' END AS status,
-           COALESCE(sp.completed_at, '') AS updated_at
-    FROM chapters c
-    LEFT JOIN subjects sub ON sub.id = c.subject_id
-    LEFT JOIN standards st ON st.id = c.standard_id
-    LEFT JOIN syllabus_progress sp ON sp.chapter_id = c.id
-    ${subjectId ? 'WHERE c.subject_id = ?' : ''}
-    ORDER BY st.std_number, sub.name, c.id
-    LIMIT 100
-  `).all(...(subjectId ? [subjectId] : []))
+  const chapters = isPgConfigured()
+    ? await pgAll(`
+        SELECT c.id, c.title, c.subject_id, sub.name AS subject_name,
+               c.standard_id, st.label AS standard_label,
+               CASE WHEN COALESCE(sp.is_completed, 0) = 1 THEN 'Completed' ELSE 'Not Started' END AS status,
+               COALESCE(sp.completed_at, '') AS updated_at
+        FROM chapters c
+        LEFT JOIN subjects sub ON sub.id = c.subject_id
+        LEFT JOIN standards st ON st.id = c.standard_id
+        LEFT JOIN syllabus_progress sp ON sp.chapter_id = c.id
+        ${subjectId ? 'WHERE c.subject_id = $1' : ''}
+        ORDER BY st.std_number, sub.name, c.id
+        LIMIT 100
+      `, subjectId ? [subjectId] : []).catch(() => [])
+    : db.prepare(`
+        SELECT c.id, c.title, c.subject_id, sub.name AS subject_name,
+               c.standard_id, st.label AS standard_label,
+               CASE WHEN COALESCE(sp.is_completed, 0) = 1 THEN 'Completed' ELSE 'Not Started' END AS status,
+               COALESCE(sp.completed_at, '') AS updated_at
+        FROM chapters c
+        LEFT JOIN subjects sub ON sub.id = c.subject_id
+        LEFT JOIN standards st ON st.id = c.standard_id
+        LEFT JOIN syllabus_progress sp ON sp.chapter_id = c.id
+        ${subjectId ? 'WHERE c.subject_id = ?' : ''}
+        ORDER BY st.std_number, sub.name, c.id
+        LIMIT 100
+      `).all(...(subjectId ? [subjectId] : []))
   return res.json({ chapters })
 })
 
-router.post('/syllabus/toggle', (req, res) => {
+router.post('/syllabus/toggle', async (req, res) => {
   const chapterId = Number(req.body?.chapter_id)
   const isCompleted = req.body?.status === 'Completed' ? 1 : 0
   if (!Number.isInteger(chapterId)) return res.status(400).json({ error: 'Invalid chapter_id.' })
+  if (isPgConfigured()) {
+    const activeYearId = Number((await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1)
+    const existing = await pgGet('SELECT id FROM syllabus_progress WHERE chapter_id = $1 LIMIT 1', [chapterId])
+    if (existing) {
+      await pgRun(
+        "UPDATE syllabus_progress SET is_completed = $1, completed_at = CASE WHEN $2 = 1 THEN NOW()::TEXT ELSE NULL END, updated_by = $3 WHERE id = $4",
+        [isCompleted, isCompleted, req.user.id, existing.id]
+      )
+    } else {
+      await pgRun(
+        "INSERT INTO syllabus_progress (chapter_id, academic_year_id, is_completed, completed_at, updated_by) VALUES ($1, $2, $3, CASE WHEN $4 = 1 THEN NOW()::TEXT ELSE NULL END, $5)",
+        [chapterId, activeYearId, isCompleted, isCompleted, req.user.id]
+      )
+    }
+    const status = isCompleted ? 'Completed' : 'Not Started'
+    logAudit(req.user.id, 'SYLLABUS_STATUS_UPDATE', 'syllabus_progress', chapterId, status)
+    return res.json({ ok: true, chapter_id: chapterId, status })
+  }
   const activeYearId = db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
   const existing = db.prepare('SELECT id FROM syllabus_progress WHERE chapter_id = ? LIMIT 1').get(chapterId)
   if (existing) {
@@ -706,8 +739,25 @@ router.post('/syllabus/toggle', (req, res) => {
 })
 
 // Study Materials (Upload, List, Share with assigned classes)
-router.get('/materials', (req, res) => {
+router.get('/materials', async (req, res) => {
   const type = String(req.query.material_type || '').trim()
+  if (isPgConfigured()) {
+    const conds = ['m.teacher_user_id = $1']
+    const params = [req.user.id]
+    if (type) { conds.push('m.material_type = $2'); params.push(type) }
+    const rows = await pgAll(`
+      SELECT m.*, sub.name AS subject_name, st.label || '-' || d.name AS class_label,
+             sf.original_name AS file_name
+      FROM teacher_study_materials m
+      LEFT JOIN subjects sub ON sub.id = m.subject_id
+      LEFT JOIN divisions d ON d.id = m.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN secure_files sf ON sf.id = m.file_id
+      WHERE ${conds.join(' AND ')}
+      ORDER BY m.id DESC
+    `, params).catch(() => [])
+    return res.json({ materials: rows })
+  }
   const conds = ['m.teacher_user_id = ?']
   const params = [req.user.id]
   if (type) { conds.push('m.material_type = ?'); params.push(type) }
@@ -726,27 +776,31 @@ router.get('/materials', (req, res) => {
   return res.json({ materials: rows })
 })
 
-router.post('/materials', (req, res) => {
+router.post('/materials', async (req, res) => {
   const title = String(req.body?.title || '').trim().slice(0, 160)
   const materialType = String(req.body?.material_type || 'Notes').trim()
   const allowed = ['Notes', 'Worksheet', 'Textbook', 'Presentation', 'Video Link', 'Revision']
   if (!title || !allowed.includes(materialType)) {
     return res.status(400).json({ error: 'Valid title and material type are required.' })
   }
+  const divId = req.body?.division_id ? Number(req.body.division_id) : null
+  const subId = req.body?.subject_id ? Number(req.body.subject_id) : null
+  const desc = String(req.body?.description || '').trim().slice(0, 400)
+  const fileId = req.body?.file_id ? Number(req.body.file_id) : null
+  const extUrl = String(req.body?.external_url || '').trim().slice(0, 300)
+  const shared = req.body?.shared_with_class === false ? 0 : 1
+  if (isPgConfigured()) {
+    const r = await pgGet(`
+      INSERT INTO teacher_study_materials (teacher_user_id, division_id, subject_id, material_type, title, description, file_id, external_url, shared_with_class)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) RETURNING id
+    `, [req.user.id, divId, subId, materialType, title, desc, fileId, extUrl, shared])
+    logAudit(req.user.id, 'STUDY_MATERIAL_UPLOAD', 'teacher_study_materials', r?.id, `${materialType}: ${title}`)
+    return res.status(201).json({ ok: true, id: Number(r?.id) })
+  }
   const r = db.prepare(`
     INSERT INTO teacher_study_materials (teacher_user_id, division_id, subject_id, material_type, title, description, file_id, external_url, shared_with_class)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    req.user.id,
-    req.body?.division_id ? Number(req.body.division_id) : null,
-    req.body?.subject_id ? Number(req.body.subject_id) : null,
-    materialType,
-    title,
-    String(req.body?.description || '').trim().slice(0, 400),
-    req.body?.file_id ? Number(req.body.file_id) : null,
-    String(req.body?.external_url || '').trim().slice(0, 300),
-    req.body?.shared_with_class === false ? 0 : 1
-  )
+  `).run(req.user.id, divId, subId, materialType, title, desc, fileId, extUrl, shared)
   logAudit(req.user.id, 'STUDY_MATERIAL_UPLOAD', 'teacher_study_materials', r.lastInsertRowid, `${materialType}: ${title}`)
   return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
 })
@@ -796,7 +850,34 @@ router.get('/my-profile', async (req, res) => {
 })
 
 // Rich Create Homework metadata (academic years, assigned classes/subjects, chapters, topics)
-router.get('/homework/meta', (req, res) => {
+router.get('/homework/meta', async (req, res) => {
+  if (isPgConfigured()) {
+    const academic_years = await pgAll('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC').catch(() => [])
+    const activeYearId = academic_years.find((y) => Number(y.is_active) === 1)?.id || academic_years[0]?.id || 1
+    const divisions = req.user.role === 'Teacher'
+      ? await pgAll(`
+          SELECT DISTINCT d.id, d.standard_id, d.name, st.std_number, st.label || '-' || d.name AS class_label
+          FROM teacher_assignments ta
+          JOIN divisions d ON d.id = ta.division_id
+          JOIN standards st ON st.id = d.standard_id
+          WHERE ta.teacher_user_id = $1 AND COALESCE(ta.is_active, TRUE) = TRUE
+          UNION
+          SELECT DISTINCT d.id, d.standard_id, d.name, st.std_number, st.label || '-' || d.name AS class_label
+          FROM class_teacher_assignments cta
+          JOIN divisions d ON d.id = cta.division_id
+          JOIN standards st ON st.id = d.standard_id
+          WHERE cta.teacher_user_id = $2 AND cta.is_active = TRUE
+          ORDER BY std_number, name
+        `, [req.user.id, req.user.id]).catch(() => [])
+      : await pgAll(`
+          SELECT d.id, d.standard_id, d.name, st.std_number, st.label || '-' || d.name AS class_label
+          FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name
+        `).catch(() => [])
+    const subjects = await pgAll('SELECT id, code, name FROM subjects ORDER BY name').catch(() => [])
+    const chapters = await pgAll('SELECT id, standard_id, subject_id, title FROM chapters ORDER BY id').catch(() => [])
+    const topics = await pgAll('SELECT id, chapter_id, title FROM topics ORDER BY id').catch(() => [])
+    return res.json({ active_year_id: activeYearId, academic_years, divisions, subjects, chapters, topics })
+  }
   const academic_years = db.prepare('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC').all()
   const activeYearId = academic_years.find((y) => y.is_active)?.id || academic_years[0]?.id || 1
 
@@ -829,7 +910,37 @@ router.get('/homework/meta', (req, res) => {
 })
 
 // List teacher's created homework (Draft + Published + Scheduled + Cancelled) with inline questions & submission stats
-router.get('/homework', (req, res) => {
+router.get('/homework', async (req, res) => {
+  if (isPgConfigured()) {
+    const hwRows = await pgAll(`
+      SELECT h.*, st.label || '-' || d.name AS class_label, sub.name AS subject_name,
+             c.title AS chapter_title, t.title AS topic_title,
+             sf.original_name AS file_name,
+             ay.name AS academic_year,
+             (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = h.division_id AND se.status = 'Active') AS enrolled_count,
+             (SELECT COUNT(*)::int FROM homework_submissions hs WHERE hs.homework_id = h.id) AS submitted_count,
+             (SELECT COUNT(*)::int FROM homework_submissions hs WHERE hs.homework_id = h.id AND hs.status = 'Evaluated') AS evaluated_count
+      FROM homework h
+      JOIN divisions d ON d.id = h.division_id
+      JOIN standards st ON st.id = d.standard_id
+      JOIN subjects sub ON sub.id = h.subject_id
+      LEFT JOIN chapters c ON c.id = h.chapter_id
+      LEFT JOIN topics t ON t.id = h.topic_id
+      LEFT JOIN secure_files sf ON sf.id = h.file_id
+      LEFT JOIN academic_years ay ON ay.id = h.academic_year_id
+      WHERE h.teacher_user_id = $1
+      ORDER BY h.id DESC
+    `, [req.user.id]).catch(() => [])
+    const rows = []
+    for (const h of hwRows) {
+      const questions = await pgAll(
+        'SELECT id, question_text, marks, sort_order FROM homework_questions WHERE homework_id = $1 ORDER BY sort_order, id',
+        [h.id]
+      ).catch(() => [])
+      rows.push({ ...h, questions })
+    }
+    return res.json({ homework: rows })
+  }
   const rows = db.prepare(`
     SELECT h.*, st.label || '-' || d.name AS class_label, sub.name AS subject_name,
            c.title AS chapter_title, t.title AS topic_title,
@@ -856,18 +967,36 @@ router.get('/homework', (req, res) => {
 })
 
 // Edit existing homework
-router.put('/homework/:id', (req, res) => {
+router.put('/homework/:id', async (req, res) => {
   const id = Number(req.params.id)
-  const hw = db.prepare('SELECT id, teacher_user_id FROM homework WHERE id = ?').get(id)
-  if (!hw) return res.status(404).json({ error: 'Homework not found.' })
-  if (req.user.role === 'Teacher' && hw.teacher_user_id !== req.user.id) {
-    return res.status(403).json({ error: 'Forbidden: you can only edit your own homework.' })
-  }
   const b = req.body || {}
   const title = String(b.title || '').trim().slice(0, 180)
   const dueDate = String(b.due_date || '').trim()
   if (!title || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
     return res.status(400).json({ error: 'Title and valid due date are required.' })
+  }
+  if (isPgConfigured()) {
+    const hw = await pgGet('SELECT id, teacher_user_id FROM homework WHERE id = $1', [id])
+    if (!hw) return res.status(404).json({ error: 'Homework not found.' })
+    if (req.user.role === 'Teacher' && Number(hw.teacher_user_id) !== Number(req.user.id)) {
+      return res.status(403).json({ error: 'Forbidden: you can only edit your own homework.' })
+    }
+    await pgRun(`
+      UPDATE homework SET title = $1, instructions = $2, due_date = $3, max_marks = $4, difficulty = $5, homework_type = $6, status = $7 WHERE id = $8
+    `, [
+      title, String(b.instructions || '').trim(), dueDate, Number(b.max_marks || 0),
+      ['Easy', 'Medium', 'Hard'].includes(b.difficulty) ? b.difficulty : 'Medium',
+      String(b.homework_type || 'Written work'),
+      ['Draft', 'Published', 'Scheduled', 'Cancelled'].includes(b.status) ? b.status : 'Published',
+      id,
+    ])
+    logAudit(req.user.id, 'HOMEWORK_EDIT', 'homework', id, title)
+    return res.json({ ok: true, id })
+  }
+  const hw = db.prepare('SELECT id, teacher_user_id FROM homework WHERE id = ?').get(id)
+  if (!hw) return res.status(404).json({ error: 'Homework not found.' })
+  if (req.user.role === 'Teacher' && hw.teacher_user_id !== req.user.id) {
+    return res.status(403).json({ error: 'Forbidden: you can only edit your own homework.' })
   }
   db.prepare(`
     UPDATE homework
@@ -888,7 +1017,7 @@ router.put('/homework/:id', (req, res) => {
 })
 
 // Create Homework (Draft or Publish) with inline questions & full metadata
-router.post('/homework', (req, res) => {
+router.post('/homework', async (req, res) => {
   const b = req.body || {}
   const title = String(b.title || '').trim().slice(0, 180)
   const divisionId = Number(b.division_id)
@@ -904,6 +1033,41 @@ router.post('/homework', (req, res) => {
 
   if (!title || !Number.isInteger(divisionId) || !Number.isInteger(subjectId) || !/^\d{4}-\d{2}-\d{2}$/.test(dueDate)) {
     return res.status(400).json({ error: 'Title, class/division, subject, and valid submission deadline are required.' })
+  }
+
+  if (isPgConfigured()) {
+    const r = await pgGet(`
+      INSERT INTO homework (
+        division_id, subject_id, teacher_user_id, title, instructions, due_date, file_id,
+        academic_year_id, chapter_id, topic_id, homework_type, assigned_date, max_marks,
+        difficulty, allow_file_submission, status
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)
+      RETURNING id
+    `, [
+      divisionId, subjectId, req.user.id, title,
+      String(b.instructions || '').trim(), dueDate,
+      b.file_id ? Number(b.file_id) : null,
+      b.academic_year_id ? Number(b.academic_year_id) : null,
+      b.chapter_id ? Number(b.chapter_id) : null,
+      b.topic_id ? Number(b.topic_id) : null,
+      homeworkType,
+      /^\d{4}-\d{2}-\d{2}$/.test(String(b.assigned_date || '')) ? String(b.assigned_date) : new Date().toISOString().slice(0, 10),
+      Number(b.max_marks || 0),
+      difficulty,
+      b.allow_file_submission !== false,
+      status,
+    ])
+    const hwId = Number(r?.id)
+    const questions = Array.isArray(b.questions) ? b.questions : []
+    let qCount = 0
+    for (let i = 0; i < questions.length; i += 1) {
+      const qt = String(questions[i]?.question_text || '').trim()
+      if (!qt) continue
+      await pgRun('INSERT INTO homework_questions (homework_id, question_text, marks, sort_order) VALUES ($1, $2, $3, $4)', [hwId, qt.slice(0, 600), Number(questions[i]?.marks || 0), i + 1])
+      qCount += 1
+    }
+    logAudit(req.user.id, status === 'Draft' ? 'HOMEWORK_DRAFT_SAVE' : 'HOMEWORK_PUBLISH', 'homework', hwId, `${title} (${homeworkType}, ${qCount} questions)`)
+    return res.status(201).json({ ok: true, id: hwId, status, questions_saved: qCount })
   }
 
   const r = db.prepare(`
@@ -942,8 +1106,18 @@ router.post('/homework', (req, res) => {
   return res.status(201).json({ ok: true, id: hwId, status, questions_saved: qCount })
 })
 
-router.patch('/homework/:id/publish', (req, res) => {
+router.patch('/homework/:id/publish', async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    const hw = await pgGet('SELECT id, teacher_user_id FROM homework WHERE id = $1', [id])
+    if (!hw) return res.status(404).json({ error: 'Homework not found.' })
+    if (req.user.role === 'Teacher' && Number(hw.teacher_user_id) !== Number(req.user.id)) {
+      return res.status(403).json({ error: 'Forbidden: you can only publish your own homework.' })
+    }
+    await pgRun("UPDATE homework SET status = 'Published' WHERE id = $1", [id])
+    logAudit(req.user.id, 'HOMEWORK_PUBLISH', 'homework', id, 'Draft published')
+    return res.json({ ok: true, id, status: 'Published' })
+  }
   const hw = db.prepare('SELECT id, teacher_user_id FROM homework WHERE id = ?').get(id)
   if (!hw) return res.status(404).json({ error: 'Homework not found.' })
   if (req.user.role === 'Teacher' && hw.teacher_user_id !== req.user.id) {
