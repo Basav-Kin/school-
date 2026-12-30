@@ -12,6 +12,7 @@ import {
 } from '../auth.js'
 
 export function initQuizMgmt() {
+  if (isPgConfigured()) return
   db.exec(`
     CREATE TABLE IF NOT EXISTS teacher_quizzes (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

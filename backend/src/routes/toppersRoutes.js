@@ -5,6 +5,7 @@ import { logAudit, requireAuth, requireRole } from '../auth.js'
 import { sanitizeSafeUrl } from '../securityMiddleware.js'
 
 export function initToppersModule() {
+  if (isPgConfigured()) return
   db.exec(`
     CREATE TABLE IF NOT EXISTS topper_records (
       id INTEGER PRIMARY KEY AUTOINCREMENT,

@@ -4,6 +4,7 @@ import { isPgConfigured, pgAll, pgGet } from '../pgDb.js'
 import { logAudit, requireAuth, requireModulePermission, requireRole } from '../auth.js'
 
 export function initTeacherAssignments() {
+  if (isPgConfigured()) return
   const taCols = db.prepare('PRAGMA table_info(teacher_assignments)').all().map((c) => c.name)
   if (taCols.length > 0 && !taCols.includes('is_active')) {
     db.exec('ALTER TABLE teacher_assignments ADD COLUMN is_active INTEGER NOT NULL DEFAULT 1;')

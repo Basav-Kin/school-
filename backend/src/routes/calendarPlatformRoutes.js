@@ -31,6 +31,7 @@ const VALID_AUDIENCES = new Set([
 ])
 
 export function initCalendarPlatform() {
+  if (isPgConfigured()) return
   const cols = db.prepare('PRAGMA table_info(school_events)').all().map((c) => c.name)
   const addCol = (name, def) => {
     if (!cols.includes(name)) db.exec(`ALTER TABLE school_events ADD COLUMN ${name} ${def};`)
