@@ -234,9 +234,30 @@ router.post('/friendly-teacher', async (req, res) => {
 })
 
 // 1. AI School Assistant (Admin ONLY — fetches real authorized school data!)
-router.post('/school-assistant', requireRole('Admin'), (req, res) => {
+router.post('/school-assistant', requireRole('Admin'), async (req, res) => {
   const q = String(req.body?.question || '').trim().toLowerCase()
   const today = new Date().toISOString().slice(0, 10)
+
+  if (isPgConfigured()) {
+    if (q.includes('absent')) {
+      const cnt = Number((await pgGet(`SELECT COUNT(*) AS c FROM attendance a JOIN attendance_statuses s ON s.id = a.status_id WHERE a.date::text = $1 AND s.name = 'Absent'`, [today]).catch(() => null))?.c || 0)
+      const names = (await pgAll(`SELECT st.full_name FROM attendance a JOIN attendance_statuses s ON s.id = a.status_id JOIN students st ON st.id = a.student_id WHERE a.date::text = $1 AND s.name = 'Absent'`, [today]).catch(() => [])).map((r) => r.full_name)
+      return res.json({ topic: 'Daily Absence Report', answer: `${cnt} student(s) marked Absent today (${today})${names.length ? `: ${names.join(', ')}` : '.'}` })
+    }
+    if (q.includes('fee') || q.includes('pending')) {
+      const rows = await pgAll(`SELECT st.label AS standard_label, d.name AS div_name, SUM(f.amount - f.concession) AS pending_total FROM fee_invoices f JOIN student_enrollments se ON se.student_id = f.student_id AND se.status = 'Active' JOIN divisions d ON d.id = se.division_id JOIN standards st ON st.id = d.standard_id WHERE f.status != 'Paid' GROUP BY d.id, st.label, d.name ORDER BY pending_total DESC`).catch(() => [])
+      const summary = rows.map((r) => `${r.standard_label}-${r.div_name}: ₹${Number(r.pending_total).toLocaleString('en-IN')}`).join(' | ')
+      return res.json({ topic: 'Pending Fee Collections by Class', answer: rows.length ? summary : 'All fee invoices are currently paid!' })
+    }
+    const students = Number((await pgGet("SELECT COUNT(*) AS c FROM students WHERE status = 'Active'").catch(() => null))?.c || 0)
+    const income = Number((await pgGet("SELECT COALESCE(SUM(amount - concession), 0) AS t FROM fee_invoices WHERE status = 'Paid'").catch(() => null))?.t || 0)
+    const expenses = Number((await pgGet('SELECT COALESCE(SUM(amount), 0) AS t FROM school_expenses').catch(() => null))?.t || 0)
+    const pendingNews = Number((await pgGet("SELECT COUNT(*) AS c FROM daily_news WHERE status = 'Pending Review'").catch(() => null))?.c || 0)
+    return res.json({
+      topic: "This Month's School Snapshot",
+      answer: `Active students: ${students} | Fees collected: ₹${income.toLocaleString('en-IN')} | Expenses: ₹${expenses.toLocaleString('en-IN')} | Net: ₹${(income - expenses).toLocaleString('en-IN')} | News awaiting approval: ${pendingNews}.`,
+    })
+  }
 
   if (q.includes('absent')) {
     const cnt = db.prepare(`

@@ -4,6 +4,7 @@ import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { canAccessStudent, getParentStudentIds, logAudit, requireAuth, requireRole } from '../auth.js'
 
 export function initExamMgmt() {
+  if (isPgConfigured()) return
   db.exec(`
     CREATE TABLE IF NOT EXISTS exam_schedules (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -60,7 +61,28 @@ function timesOverlap(aStart, aEnd, bStart, bEnd) {
 const router = Router()
 router.use(requireAuth)
 
-router.get('/meta', (req, res) => {
+router.get('/meta', async (req, res) => {
+  if (isPgConfigured()) {
+    const academicYears = await pgAll('SELECT * FROM academic_years ORDER BY is_active DESC, start_date DESC').catch(() => [])
+    const examTypes = await pgAll('SELECT * FROM exam_types ORDER BY id').catch(() => [])
+    const exams = await pgAll(`
+      SELECT e.*, et.name AS exam_type_name, ay.name AS academic_year_name
+      FROM exams e LEFT JOIN exam_types et ON et.id = e.exam_type_id LEFT JOIN academic_years ay ON ay.id = e.academic_year_id
+      ORDER BY e.start_date DESC, e.id DESC
+    `).catch(() => [])
+    const divisions = await pgAll(`
+      SELECT d.id, d.name, d.standard_id, st.std_number, st.label AS standard_label, st.label || '-' || d.name AS class_label
+      FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name
+    `).catch(() => [])
+    const subjects = await pgAll('SELECT * FROM subjects ORDER BY name').catch(() => [])
+    const rooms = await pgAll('SELECT * FROM rooms ORDER BY name').catch(() => [])
+    const teachers = await pgAll(`
+      SELECT u.id, u.full_name, u.email FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE r.name IN ('Teacher', 'Admin') AND u.is_active = TRUE ORDER BY u.full_name
+    `).catch(() => [])
+    const gradeScales = await pgAll('SELECT * FROM grade_scales ORDER BY min_pct DESC').catch(() => [])
+    return res.json({ academic_years: academicYears, exam_types: examTypes, exams, divisions, subjects, rooms, teachers, grade_scales: gradeScales, assigned_pairs: null })
+  }
   const academicYears = db.prepare('SELECT * FROM academic_years ORDER BY is_active DESC, start_date DESC').all()
   const examTypes = db.prepare('SELECT * FROM exam_types ORDER BY id').all()
   const exams = db
@@ -222,10 +244,19 @@ router.get('/dashboard', (req, res) => {
 })
 
 // Admin-only exam creation & schedule management with clash checks
-router.post('/exams', requireRole('Admin'), (req, res) => {
+router.post('/exams', requireRole('Admin'), async (req, res) => {
   const { name, exam_type_id, academic_year_id, start_date } = req.body || {}
   if (!String(name || '').trim() || !exam_type_id || !start_date) {
     return res.status(400).json({ error: 'Exam name, type, and start date are required.' })
+  }
+  if (isPgConfigured()) {
+    const ayId = Number(academic_year_id) || (await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
+    const r = await pgGet(
+      'INSERT INTO exams (academic_year_id, exam_type_id, name, start_date) VALUES ($1, $2, $3, $4) RETURNING id',
+      [ayId, Number(exam_type_id), String(name).trim(), String(start_date).trim()]
+    )
+    logAudit(req.user.id, 'EXAM_CREATE', 'exams', r?.id, String(name).trim())
+    return res.status(201).json({ ok: true, id: Number(r?.id) })
   }
   const ayId = Number(academic_year_id) || db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
   const r = db
@@ -235,16 +266,33 @@ router.post('/exams', requireRole('Admin'), (req, res) => {
   return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
 })
 
-router.delete('/exams/:id', requireRole('Admin'), (req, res) => {
+router.delete('/exams/:id', requireRole('Admin'), async (req, res) => {
   const id = Number(req.params.id)
-  db.prepare('DELETE FROM exams WHERE id = ?').run(id)
+  if (isPgConfigured()) await pgQuery('DELETE FROM exams WHERE id = $1', [id])
+  else db.prepare('DELETE FROM exams WHERE id = ?').run(id)
   logAudit(req.user.id, 'EXAM_DELETE', 'exams', id, 'deleted')
   return res.json({ ok: true })
 })
 
-router.get('/schedules', (req, res) => {
+router.get('/schedules', async (req, res) => {
   const examId = req.query.exam_id ? Number(req.query.exam_id) : null
   const divisionId = req.query.division_id ? Number(req.query.division_id) : null
+  if (isPgConfigured()) {
+    const conds = []
+    const params = []
+    if (examId) { params.push(examId); conds.push(`es.exam_id = $${params.length}`) }
+    if (divisionId) { params.push(divisionId); conds.push(`es.division_id = $${params.length}`) }
+    const where = conds.length ? `WHERE ${conds.join(' AND ')}` : ''
+    const rows = await pgAll(`
+      SELECT es.*, e.name AS exam_name, sub.name AS subject_name, st.label || '-' || d.name AS class_label,
+             r.name AS room_name, u.full_name AS invigilator_name
+      FROM exam_schedules es JOIN exams e ON e.id = es.exam_id JOIN subjects sub ON sub.id = es.subject_id
+      JOIN divisions d ON d.id = es.division_id JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN rooms r ON r.id = es.room_id LEFT JOIN users u ON u.id = es.invigilator_user_id
+      ${where} ORDER BY es.exam_date ASC, es.start_time ASC
+    `, params).catch(() => [])
+    return res.json({ schedules: rows })
+  }
   const conds = []
   const params = []
   if (examId) { conds.push('es.exam_id = ?'); params.push(examId) }
@@ -333,9 +381,10 @@ router.post('/schedules', requireRole('Admin'), (req, res) => {
   return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
 })
 
-router.delete('/schedules/:id', requireRole('Admin'), (req, res) => {
+router.delete('/schedules/:id', requireRole('Admin'), async (req, res) => {
   const id = Number(req.params.id)
-  db.prepare('DELETE FROM exam_schedules WHERE id = ?').run(id)
+  if (isPgConfigured()) await pgQuery('DELETE FROM exam_schedules WHERE id = $1', [id])
+  else db.prepare('DELETE FROM exam_schedules WHERE id = ?').run(id)
   logAudit(req.user.id, 'EXAM_SCHEDULE_DELETE', 'exam_schedules', id, 'deleted')
   return res.json({ ok: true })
 })
