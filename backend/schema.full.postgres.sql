@@ -158,7 +158,7 @@ CREATE TABLE IF NOT EXISTS "class_teacher_assignments" (
   "academic_year_id" INTEGER NOT NULL,
   "division_id" INTEGER NOT NULL,
   "teacher_user_id" INTEGER NOT NULL,
-  "is_active" INTEGER NOT NULL DEFAULT 1,
+  "is_active" BOOLEAN NOT NULL DEFAULT TRUE,
   "assigned_by" INTEGER,
   "remarks" TEXT DEFAULT '',
   "assigned_at" TEXT NOT NULL DEFAULT (NOW()::TEXT),
@@ -577,7 +577,7 @@ CREATE TABLE IF NOT EXISTS "notices" (
   "scope" TEXT NOT NULL DEFAULT 'School',
   "division_id" INTEGER,
   "created_by" INTEGER NOT NULL,
-  "is_published" INTEGER NOT NULL DEFAULT 1,
+  "is_published" BOOLEAN NOT NULL DEFAULT TRUE,
   "created_at" TEXT DEFAULT (NOW()::TEXT)
 );
 
@@ -1111,7 +1111,7 @@ CREATE TABLE IF NOT EXISTS "teacher_assignments" (
   "academic_year_id" INTEGER NOT NULL,
   "division_id" INTEGER NOT NULL,
   "subject_id" INTEGER NOT NULL,
-  "is_active" INTEGER NOT NULL DEFAULT 1,
+  "is_active" BOOLEAN NOT NULL DEFAULT TRUE,
   "assigned_by" INTEGER,
   "created_at" TEXT DEFAULT ''
 );
