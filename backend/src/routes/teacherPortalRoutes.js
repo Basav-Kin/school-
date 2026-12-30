@@ -1,7 +1,9 @@
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import {
   getTeacherDivisionIds,
+  getTeacherDivisionIdsPg,
   hashPassword,
   logAudit,
   requireAuth,
@@ -470,10 +472,50 @@ router.get('/dashboard', (req, res) => {
 })
 
 // Dashboard Overview: Pending Tasks + Notifications + Summary Counts
-router.get('/overview', (req, res) => {
-  const tid = req.user.id
-  const divIds = req.user.role === 'Teacher' ? getTeacherDivisionIds(tid) : []
+router.get('/overview', async (req, res) => {
+  const tid = Number(req.user.id)
   const today = new Date().toISOString().slice(0, 10)
+  if (isPgConfigured()) {
+    const divIds = req.user.role === 'Teacher' ? await getTeacherDivisionIdsPg(tid) : []
+    const countsRow = await pgGet(
+      `SELECT
+        (SELECT COUNT(*)::int FROM platform_notifications WHERE recipient_user_id = $1 AND is_read = FALSE) AS unread_notifications,
+        (SELECT COUNT(*)::int FROM homework_submissions hs JOIN homework h ON h.id = hs.homework_id WHERE h.teacher_user_id = $1 AND hs.status != 'Evaluated') AS pending_hw_evals,
+        (SELECT COUNT(*)::int FROM staff_leaves WHERE staff_user_id = $1 AND status = 'Pending') AS my_pending_staff_leaves`,
+      [tid]
+    ).catch(() => ({ unread_notifications: 0, pending_hw_evals: 0, my_pending_staff_leaves: 0 }))
+    let pending_leaves = 0
+    let attendance_marked_today = 0
+    if (divIds.length > 0) {
+      const divRow = await pgGet(
+        `SELECT
+          (SELECT COUNT(*)::int FROM student_leaves sl JOIN student_enrollments se ON se.student_id = sl.student_id AND se.status = 'Active' WHERE se.division_id = ANY($1::int[]) AND sl.status = 'Pending') AS pending_leaves,
+          (SELECT COUNT(DISTINCT division_id)::int FROM attendance WHERE division_id = ANY($1::int[]) AND date = $2) AS marked_today`,
+        [divIds, today]
+      ).catch(() => ({ pending_leaves: 0, marked_today: 0 }))
+      pending_leaves = divRow?.pending_leaves || 0
+      attendance_marked_today = divRow?.marked_today || 0
+    }
+    const recent_notifications = await pgAll(
+      `SELECT id, notif_type, title, body, is_read, created_at
+       FROM platform_notifications WHERE recipient_user_id = $1 ORDER BY id DESC LIMIT 15`,
+      [tid]
+    ).catch(() => [])
+    return res.json({
+      today,
+      counts: {
+        assigned_divisions: divIds.length,
+        unread_notifications: countsRow?.unread_notifications || 0,
+        pending_hw_evals: countsRow?.pending_hw_evals || 0,
+        pending_leaves,
+        attendance_marked_today,
+        unmarked_divisions_today: Math.max(0, divIds.length - attendance_marked_today),
+        my_pending_staff_leaves: countsRow?.my_pending_staff_leaves || 0,
+      },
+      recent_notifications,
+    })
+  }
+  const divIds = req.user.role === 'Teacher' ? getTeacherDivisionIds(tid) : []
 
   const unread_notifications = db.prepare(`
     SELECT COUNT(*) AS c FROM platform_notifications
@@ -528,25 +570,54 @@ router.get('/overview', (req, res) => {
 })
 
 // Teacher's personal Staff Attendance & Check-In / Check-Out
-router.get('/my-attendance', (req, res) => {
-  const tid = req.user.id
-  const rows = db.prepare(`
-    SELECT id, date, status, check_in_time, check_out_time, break_minutes, working_minutes,
-           is_late_arrival, is_early_departure, source, remarks
-    FROM staff_attendance
-    WHERE staff_user_id = ?
-    ORDER BY date DESC LIMIT 60
-  `).all(tid)
+router.get('/my-attendance', async (req, res) => {
+  const tid = Number(req.user.id)
   const today = new Date().toISOString().slice(0, 10)
-  const today_record = rows.find((r) => r.date === today) || null
+  const rows = isPgConfigured()
+    ? await pgAll(
+        `SELECT id, date, status, check_in_time, check_out_time, break_minutes, working_minutes,
+                is_late_arrival, is_early_departure, source, remarks
+         FROM staff_attendance WHERE staff_user_id = $1 ORDER BY date DESC LIMIT 60`,
+        [tid]
+      ).catch(() => [])
+    : db.prepare(`
+        SELECT id, date, status, check_in_time, check_out_time, break_minutes, working_minutes,
+               is_late_arrival, is_early_departure, source, remarks
+        FROM staff_attendance WHERE staff_user_id = ? ORDER BY date DESC LIMIT 60
+      `).all(tid)
+  const today_record = rows.find((r) => String(r.date).slice(0, 10) === today) || null
   return res.json({ today, today_record, records: rows })
 })
 
-router.post('/my-checkin', (req, res) => {
-  const tid = req.user.id
+router.post('/my-checkin', async (req, res) => {
+  const tid = Number(req.user.id)
   const action = req.body?.action === 'checkout' ? 'checkout' : 'checkin'
   const today = new Date().toISOString().slice(0, 10)
   const nowTime = new Date().toTimeString().slice(0, 5)
+  if (isPgConfigured()) {
+    const existing = await pgGet('SELECT * FROM staff_attendance WHERE staff_user_id = $1 AND date = $2', [tid, today])
+    if (action === 'checkin') {
+      if (existing) {
+        await pgQuery("UPDATE staff_attendance SET check_in_time = COALESCE(NULLIF(check_in_time, ''), $1), source = 'Portal' WHERE id = $2", [nowTime, Number(existing.id)])
+      } else {
+        const isLate = nowTime > '09:15'
+        await pgQuery(
+          `INSERT INTO staff_attendance (staff_user_id, date, status, check_in_time, is_late_arrival, source, marked_by, remarks)
+           VALUES ($1, $2, $3, $4, $5, 'Portal', $1, 'Self check-in')`,
+          [tid, today, isLate ? 'Late' : 'Present', nowTime, isLate]
+        )
+      }
+      logAudit(tid, 'TEACHER_SELF_CHECKIN', 'staff_attendance', null, `${today} ${nowTime}`)
+      return res.json({ ok: true, action, time: nowTime })
+    }
+    if (!existing) return res.status(400).json({ error: 'Please check in first before checking out.' })
+    const [ih, im] = String(existing.check_in_time || nowTime).split(':').map(Number)
+    const [oh, om] = nowTime.split(':').map(Number)
+    const workMins = Math.max(0, (oh * 60 + om) - (ih * 60 + im) - Number(existing.break_minutes || 0))
+    await pgQuery('UPDATE staff_attendance SET check_out_time = $1, working_minutes = $2 WHERE id = $3', [nowTime, workMins, Number(existing.id)])
+    logAudit(tid, 'TEACHER_SELF_CHECKOUT', 'staff_attendance', existing.id, `${today} ${nowTime} mins=${workMins}`)
+    return res.json({ ok: true, action, time: nowTime, working_minutes: workMins })
+  }
   const existing = db.prepare('SELECT * FROM staff_attendance WHERE staff_user_id = ? AND date = ?').get(tid, today)
 
   if (action === 'checkin') {
@@ -577,26 +648,24 @@ router.post('/my-checkin', (req, res) => {
 })
 
 // Teacher's personal Staff Leaves
-router.get('/my-leaves', (req, res) => {
-  const rows = db.prepare(`
-    SELECT id, leave_date, reason, status
-    FROM staff_leaves
-    WHERE staff_user_id = ?
-    ORDER BY id DESC
-  `).all(req.user.id)
+router.get('/my-leaves', async (req, res) => {
+  const rows = isPgConfigured()
+    ? await pgAll('SELECT id, leave_date, reason, status FROM staff_leaves WHERE staff_user_id = $1 ORDER BY id DESC', [Number(req.user.id)]).catch(() => [])
+    : db.prepare('SELECT id, leave_date, reason, status FROM staff_leaves WHERE staff_user_id = ? ORDER BY id DESC').all(req.user.id)
   return res.json({ leaves: rows })
 })
 
-router.post('/my-leaves', (req, res) => {
+router.post('/my-leaves', async (req, res) => {
   const leaveDate = String(req.body?.leave_date || '').trim()
   const reason = String(req.body?.reason || '').trim().slice(0, 300)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(leaveDate) || !reason) {
     return res.status(400).json({ error: 'Valid date and reason are required.' })
   }
-  const r = db.prepare('INSERT INTO staff_leaves (staff_user_id, leave_date, reason, status) VALUES (?, ?, ?, ?)')
-    .run(req.user.id, leaveDate, reason, 'Pending')
-  logAudit(req.user.id, 'TEACHER_LEAVE_APPLY', 'staff_leaves', r.lastInsertRowid, `${leaveDate}: ${reason}`)
-  return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
+  const id = isPgConfigured()
+    ? (await pgGet("INSERT INTO staff_leaves (staff_user_id, leave_date, reason, status) VALUES ($1, $2, $3, 'Pending') RETURNING id", [Number(req.user.id), leaveDate, reason]))?.id
+    : db.prepare('INSERT INTO staff_leaves (staff_user_id, leave_date, reason, status) VALUES (?, ?, ?, ?)').run(req.user.id, leaveDate, reason, 'Pending').lastInsertRowid
+  logAudit(req.user.id, 'TEACHER_LEAVE_APPLY', 'staff_leaves', id, `${leaveDate}: ${reason}`)
+  return res.status(201).json({ ok: true, id: Number(id) })
 })
 
 // Chapters & Syllabus Progress
@@ -683,8 +752,25 @@ router.post('/materials', (req, res) => {
 })
 
 // Teacher Profile & Documents
-router.get('/my-profile', (req, res) => {
-  const tid = req.user.id
+router.get('/my-profile', async (req, res) => {
+  const tid = Number(req.user.id)
+  if (isPgConfigured()) {
+    const user = await pgGet(
+      `SELECT u.id, u.full_name, u.email, u.phone, u.created_at,
+              COALESCE(dep.name, '') AS department, COALESCE(dg.name, '') AS designation,
+              COALESCE(u.employee_id, '') AS employee_id, u.two_factor_enabled,
+              sp.qualification, sp.joining_date, sp.staff_category
+       FROM users u
+       LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+       LEFT JOIN departments dep ON dep.id = u.department_id
+       LEFT JOIN designations dg ON dg.id = u.designation_id
+       WHERE u.id = $1`,
+      [tid]
+    )
+    const documents = await pgAll('SELECT id, cert_type, cert_no, issued_date, notes FROM staff_certificates WHERE staff_user_id = $1 ORDER BY id DESC', [tid]).catch(() => [])
+    const sessions = await pgAll('SELECT id, device_label, ip_address, created_at, last_seen_at, revoked_at FROM user_sessions WHERE user_id = $1 ORDER BY id DESC LIMIT 20', [tid]).catch(() => [])
+    return res.json({ user, documents, sessions })
+  }
   const user = db.prepare(`
     SELECT u.id, u.full_name, u.email, u.phone, u.created_at, u.department, u.designation, u.employee_id, u.two_factor_enabled,
            sp.qualification, sp.joining_date, sp.staff_category
