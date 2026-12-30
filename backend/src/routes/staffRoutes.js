@@ -386,26 +386,46 @@ router.get('/:id/profile', (req, res) => {
 })
 
 // Departments & Designations
-router.get('/departments', (_req, res) => {
+router.get('/departments', async (_req, res) => {
+  if (isPgConfigured()) {
+    return res.json({ departments: await pgAll('SELECT * FROM staff_departments ORDER BY name') })
+  }
   return res.json({ departments: db.prepare('SELECT * FROM staff_departments ORDER BY name').all() })
 })
 
-router.post('/departments', (req, res) => {
+router.post('/departments', async (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 80)
   const description = String(req.body?.description || '').trim().slice(0, 200)
   if (name.length < 2) return res.status(400).json({ error: 'Department name required.' })
+  if (isPgConfigured()) {
+    await pgQuery('INSERT INTO staff_departments (name, description) VALUES ($1, $2) ON CONFLICT (name) DO NOTHING', [name, description])
+    logAudit(req.user.id, 'STAFF_DEPT_CREATE', 'staff_departments', null, name)
+    return res.status(201).json({ departments: await pgAll('SELECT * FROM staff_departments ORDER BY name') })
+  }
   db.prepare('INSERT OR IGNORE INTO staff_departments (name, description) VALUES (?, ?)').run(name, description)
   logAudit(req.user.id, 'STAFF_DEPT_CREATE', 'staff_departments', null, name)
   return res.status(201).json({ departments: db.prepare('SELECT * FROM staff_departments ORDER BY name').all() })
 })
 
-router.delete('/departments/:id', (req, res) => {
+router.delete('/departments/:id', async (req, res) => {
+  if (isPgConfigured()) {
+    await pgQuery('DELETE FROM staff_departments WHERE id = $1', [Number(req.params.id)])
+    return res.json({ departments: await pgAll('SELECT * FROM staff_departments ORDER BY name') })
+  }
   db.prepare('DELETE FROM staff_departments WHERE id = ?').run(Number(req.params.id))
   return res.json({ departments: db.prepare('SELECT * FROM staff_departments ORDER BY name').all() })
 })
 
 // Staff Responsibilities
-router.get('/responsibilities', (_req, res) => {
+router.get('/responsibilities', async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT sr.*, u.full_name, u.email
+      FROM staff_responsibilities sr JOIN users u ON u.id = sr.staff_user_id
+      ORDER BY sr.id DESC
+    `)
+    return res.json({ responsibilities: rows })
+  }
   const rows = db.prepare(`
     SELECT sr.*, u.full_name, u.email
     FROM staff_responsibilities sr JOIN users u ON u.id = sr.staff_user_id
@@ -414,17 +434,26 @@ router.get('/responsibilities', (_req, res) => {
   return res.json({ responsibilities: rows })
 })
 
-router.post('/responsibilities', (req, res) => {
+router.post('/responsibilities', async (req, res) => {
   const uid = Number(req.body?.staff_user_id)
   const title = String(req.body?.title || '').trim().slice(0, 120)
   const scope = String(req.body?.scope || '').trim().slice(0, 120)
   if (!Number.isInteger(uid) || !title) return res.status(400).json({ error: 'Staff member and responsibility title required.' })
+  if (isPgConfigured()) {
+    const row = await pgGet('INSERT INTO staff_responsibilities (staff_user_id, title, scope) VALUES ($1, $2, $3) RETURNING id', [uid, title, scope])
+    logAudit(req.user.id, 'STAFF_RESPONSIBILITY_ASSIGN', 'staff_responsibilities', row?.id, title)
+    return res.status(201).json({ id: row?.id })
+  }
   const r = db.prepare('INSERT INTO staff_responsibilities (staff_user_id, title, scope) VALUES (?, ?, ?)').run(uid, title, scope)
   logAudit(req.user.id, 'STAFF_RESPONSIBILITY_ASSIGN', 'staff_responsibilities', r.lastInsertRowid, title)
   return res.status(201).json({ id: r.lastInsertRowid })
 })
 
-router.delete('/responsibilities/:id', (req, res) => {
+router.delete('/responsibilities/:id', async (req, res) => {
+  if (isPgConfigured()) {
+    await pgQuery('DELETE FROM staff_responsibilities WHERE id = $1', [Number(req.params.id)])
+    return res.json({ ok: true })
+  }
   db.prepare('DELETE FROM staff_responsibilities WHERE id = ?').run(Number(req.params.id))
   return res.json({ ok: true })
 })
@@ -851,17 +880,42 @@ router.patch('/attendance/corrections/:id', (req, res) => {
 })
 
 // Leave Management (approve/reject)
-router.patch('/leaves/:id', (req, res) => {
+router.patch('/leaves/:id', async (req, res) => {
   const id = Number(req.params.id)
   const status = String(req.body?.status || '')
   if (!['Approved', 'Rejected'].includes(status)) return res.status(400).json({ error: 'Status must be Approved or Rejected.' })
+  if (isPgConfigured()) {
+    await pgQuery('UPDATE staff_leaves SET status = $1 WHERE id = $2', [status, id])
+    logAudit(req.user.id, 'STAFF_LEAVE_REVIEW', 'staff_leaves', id, status)
+    return res.json({ ok: true, status })
+  }
   db.prepare('UPDATE staff_leaves SET status = ? WHERE id = ?').run(status, id)
   logAudit(req.user.id, 'STAFF_LEAVE_REVIEW', 'staff_leaves', id, status)
   return res.json({ ok: true, status })
 })
 
 // Timetable & Workload
-router.get('/timetable-workload', (_req, res) => {
+router.get('/timetable-workload', async (_req, res) => {
+  if (isPgConfigured()) {
+    const workload = await pgAll(`
+      SELECT u.id, u.full_name, COUNT(t.id)::int AS periods_per_week
+      FROM users u JOIN roles r ON r.id = u.role_id
+      LEFT JOIN timetables t ON t.teacher_user_id = u.id
+      WHERE r.name = 'Teacher'
+      GROUP BY u.id, u.full_name ORDER BY u.full_name
+    `)
+    const slots = await pgAll(`
+      SELECT t.id, t.day_of_week, t.start_time, t.end_time,
+             u.full_name AS teacher_name, sub.name AS subject, st.label || '-' || d.name AS class_label
+      FROM timetables t
+      JOIN users u ON u.id = t.teacher_user_id
+      JOIN subjects sub ON sub.id = t.subject_id
+      JOIN divisions d ON d.id = t.division_id
+      JOIN standards st ON st.id = d.standard_id
+      ORDER BY u.full_name, t.day_of_week, t.start_time
+    `)
+    return res.json({ workload, slots })
+  }
   const workload = db.prepare(`
     SELECT u.id, u.full_name, COUNT(t.id) AS periods_per_week
     FROM users u JOIN roles r ON r.id = u.role_id
@@ -883,7 +937,17 @@ router.get('/timetable-workload', (_req, res) => {
 })
 
 // Performance & Appraisals
-router.get('/appraisals', (_req, res) => {
+router.get('/appraisals', async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT a.*, u.full_name, r.full_name AS reviewer_name
+      FROM staff_appraisals a
+      JOIN users u ON u.id = a.staff_user_id
+      LEFT JOIN users r ON r.id = a.reviewed_by
+      ORDER BY a.id DESC
+    `)
+    return res.json({ appraisals: rows })
+  }
   const rows = db.prepare(`
     SELECT a.*, u.full_name, r.full_name AS reviewer_name
     FROM staff_appraisals a
@@ -894,13 +958,22 @@ router.get('/appraisals', (_req, res) => {
   return res.json({ appraisals: rows })
 })
 
-router.post('/appraisals', (req, res) => {
+router.post('/appraisals', async (req, res) => {
   const uid = Number(req.body?.staff_user_id)
   const period = String(req.body?.period || '2026-27').trim().slice(0, 40)
   const rating = Math.min(5, Math.max(1, Number(req.body?.rating || 4)))
   const strengths = String(req.body?.strengths || '').trim().slice(0, 400)
   const improvements = String(req.body?.improvements || '').trim().slice(0, 400)
   if (!Number.isInteger(uid)) return res.status(400).json({ error: 'Select a staff member.' })
+  if (isPgConfigured()) {
+    const row = await pgGet(
+      `INSERT INTO staff_appraisals (staff_user_id, period, rating, strengths, improvements, reviewed_by)
+       VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`,
+      [uid, period, rating, strengths, improvements, Number(req.user.id)]
+    )
+    logAudit(req.user.id, 'STAFF_APPRAISAL_CREATE', 'staff_appraisals', row?.id, `${period} rating=${rating}`)
+    return res.status(201).json({ id: row?.id })
+  }
   const r = db.prepare(`
     INSERT INTO staff_appraisals (staff_user_id, period, rating, strengths, improvements, reviewed_by)
     VALUES (?, ?, ?, ?, ?, ?)
@@ -910,7 +983,19 @@ router.post('/appraisals', (req, res) => {
 })
 
 // Salary, Payroll & Slips
-router.get('/payroll', (_req, res) => {
+router.get('/payroll', async (_req, res) => {
+  if (isPgConfigured()) {
+    const slips = await pgAll(`
+      SELECT p.*, u.full_name, u.email, COALESCE(dg.name, r.name) AS designation
+      FROM staff_payroll_slips p
+      JOIN users u ON u.id = p.staff_user_id
+      JOIN roles r ON r.id = u.role_id
+      LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+      LEFT JOIN designations dg ON dg.id = sp.designation_id
+      ORDER BY p.month DESC, u.full_name
+    `)
+    return res.json({ slips })
+  }
   const slips = db.prepare(`
     SELECT p.*, u.full_name, u.email, COALESCE(sp.designation, r.name) AS designation
     FROM staff_payroll_slips p
@@ -922,7 +1007,7 @@ router.get('/payroll', (_req, res) => {
   return res.json({ slips })
 })
 
-router.post('/payroll', (req, res) => {
+router.post('/payroll', async (req, res) => {
   const uid = Number(req.body?.staff_user_id)
   const month = String(req.body?.month || new Date().toISOString().slice(0, 7))
   const basic = Math.max(0, Number(req.body?.basic_salary || 0))
@@ -931,6 +1016,20 @@ router.post('/payroll', (req, res) => {
   const net = Math.max(0, basic + allowances - deductions)
   if (!Number.isInteger(uid) || !/^\d{4}-\d{2}$/.test(month)) {
     return res.status(400).json({ error: 'Valid staff member and month (YYYY-MM) required.' })
+  }
+  if (isPgConfigured()) {
+    await pgQuery(
+      `INSERT INTO staff_payroll_slips (staff_user_id, month, basic_salary, allowances, deductions, net_salary, status)
+       VALUES ($1, $2, $3, $4, $5, $6, 'Pending')
+       ON CONFLICT (staff_user_id, month) DO UPDATE SET
+         basic_salary = EXCLUDED.basic_salary,
+         allowances = EXCLUDED.allowances,
+         deductions = EXCLUDED.deductions,
+         net_salary = EXCLUDED.net_salary`,
+      [uid, month, basic, allowances, deductions, net]
+    )
+    logAudit(req.user.id, 'STAFF_PAYROLL_GENERATE', 'staff_payroll_slips', uid, `${month} net=₹${net}`)
+    return res.status(201).json({ ok: true, net_salary: net })
   }
   db.prepare(`
     INSERT INTO staff_payroll_slips (staff_user_id, month, basic_salary, allowances, deductions, net_salary, status)
@@ -945,15 +1044,29 @@ router.post('/payroll', (req, res) => {
   return res.status(201).json({ ok: true, net_salary: net })
 })
 
-router.patch('/payroll/:id/pay', (req, res) => {
+router.patch('/payroll/:id/pay', async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    await pgQuery("UPDATE staff_payroll_slips SET status = 'Paid', paid_at = NOW()::TEXT WHERE id = $1", [id])
+    logAudit(req.user.id, 'STAFF_PAYROLL_PAID', 'staff_payroll_slips', id, 'Marked Paid')
+    return res.json({ ok: true })
+  }
   db.prepare("UPDATE staff_payroll_slips SET status = 'Paid', paid_at = datetime('now') WHERE id = ?").run(id)
   logAudit(req.user.id, 'STAFF_PAYROLL_PAID', 'staff_payroll_slips', id, 'Marked Paid')
   return res.json({ ok: true })
 })
 
 // Documents
-router.get('/documents', (_req, res) => {
+router.get('/documents', async (_req, res) => {
+  if (isPgConfigured()) {
+    const files = await pgAll(`
+      SELECT id, original_name, mime_type, size_bytes, entity_id, created_at
+      FROM secure_files
+      WHERE entity_type = 'staff'
+      ORDER BY id DESC
+    `)
+    return res.json({ documents: files })
+  }
   const files = db.prepare(`
     SELECT id, original_name, mime_type, size_bytes, entity_id, created_at
     FROM secure_files
@@ -964,7 +1077,15 @@ router.get('/documents', (_req, res) => {
 })
 
 // Certificates & Experience
-router.get('/certificates', (_req, res) => {
+router.get('/certificates', async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT c.*, u.full_name, u.email
+      FROM staff_certificates c JOIN users u ON u.id = c.staff_user_id
+      ORDER BY c.id DESC
+    `)
+    return res.json({ certificates: rows })
+  }
   const rows = db.prepare(`
     SELECT c.*, u.full_name, u.email
     FROM staff_certificates c JOIN users u ON u.id = c.staff_user_id
