@@ -1129,8 +1129,31 @@ router.patch('/homework/:id/publish', async (req, res) => {
 })
 
 // Duplicate existing homework as Draft
-router.post('/homework/:id/duplicate', (req, res) => {
+router.post('/homework/:id/duplicate', async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    const hw = await pgGet('SELECT * FROM homework WHERE id = $1', [id])
+    if (!hw) return res.status(404).json({ error: 'Homework not found.' })
+    const r = await pgGet(`
+      INSERT INTO homework (
+        division_id, subject_id, teacher_user_id, title, instructions, due_date, file_id,
+        academic_year_id, chapter_id, topic_id, homework_type, assigned_date, max_marks,
+        difficulty, allow_file_submission, status
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 'Draft')
+      RETURNING id
+    `, [
+      hw.division_id, hw.subject_id, req.user.id, `${hw.title} (Copy)`, hw.instructions, hw.due_date, hw.file_id,
+      hw.academic_year_id, hw.chapter_id, hw.topic_id, hw.homework_type || 'Written work',
+      new Date().toISOString().slice(0, 10), hw.max_marks || 0, hw.difficulty || 'Medium', hw.allow_file_submission ?? true,
+    ])
+    const newId = Number(r?.id)
+    const qs = await pgAll('SELECT question_text, marks, sort_order FROM homework_questions WHERE homework_id = $1', [id]).catch(() => [])
+    for (const q of qs) {
+      await pgRun('INSERT INTO homework_questions (homework_id, question_text, marks, sort_order) VALUES ($1, $2, $3, $4)', [newId, q.question_text, q.marks, q.sort_order])
+    }
+    logAudit(req.user.id, 'HOMEWORK_DUPLICATE', 'homework', newId, `from=${id}`)
+    return res.status(201).json({ ok: true, id: newId })
+  }
   const hw = db.prepare('SELECT * FROM homework WHERE id = ?').get(id)
   if (!hw) return res.status(404).json({ error: 'Homework not found.' })
   const r = db.prepare(`
@@ -1153,8 +1176,18 @@ router.post('/homework/:id/duplicate', (req, res) => {
 })
 
 // Cancel homework
-router.patch('/homework/:id/cancel', (req, res) => {
+router.patch('/homework/:id/cancel', async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    const hw = await pgGet('SELECT id, teacher_user_id FROM homework WHERE id = $1', [id])
+    if (!hw) return res.status(404).json({ error: 'Homework not found.' })
+    if (req.user.role === 'Teacher' && Number(hw.teacher_user_id) !== Number(req.user.id)) {
+      return res.status(403).json({ error: 'Forbidden' })
+    }
+    await pgRun("UPDATE homework SET status = 'Cancelled' WHERE id = $1", [id])
+    logAudit(req.user.id, 'HOMEWORK_CANCEL', 'homework', id, 'Cancelled')
+    return res.json({ ok: true, id, status: 'Cancelled' })
+  }
   const hw = db.prepare('SELECT id, teacher_user_id FROM homework WHERE id = ?').get(id)
   if (!hw) return res.status(404).json({ error: 'Homework not found.' })
   if (req.user.role === 'Teacher' && hw.teacher_user_id !== req.user.id) {
@@ -1166,7 +1199,23 @@ router.patch('/homework/:id/cancel', (req, res) => {
 })
 
 // Distribute / Assign Homework (class, multiple divisions, or selected students) with Teacher scope check
-router.get('/homework-assignments', (req, res) => {
+router.get('/homework-assignments', async (req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT ha.*, h.title AS homework_title, sub.name AS subject_name,
+             st.label || '-' || d.name AS class_label,
+             s.full_name AS student_name
+      FROM homework_assignments ha
+      JOIN homework h ON h.id = ha.homework_id
+      JOIN subjects sub ON sub.id = h.subject_id
+      LEFT JOIN divisions d ON d.id = ha.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN students s ON s.id = ha.student_id
+      WHERE ha.assigned_by = $1 OR h.teacher_user_id = $2
+      ORDER BY ha.id DESC LIMIT 100
+    `, [req.user.id, req.user.id]).catch(() => [])
+    return res.json({ assignments: rows })
+  }
   const rows = db.prepare(`
     SELECT ha.*, h.title AS homework_title, sub.name AS subject_name,
            st.label || '-' || d.name AS class_label,
@@ -1183,8 +1232,61 @@ router.get('/homework-assignments', (req, res) => {
   return res.json({ assignments: rows })
 })
 
-router.post('/homework/:id/assign', (req, res) => {
+router.post('/homework/:id/assign', async (req, res) => {
   const hwId = Number(req.params.id)
+  if (isPgConfigured()) {
+    const hw = await pgGet('SELECT * FROM homework WHERE id = $1', [hwId])
+    if (!hw) return res.status(404).json({ error: 'Homework not found.' })
+    const divisionIds = Array.isArray(req.body?.division_ids) ? req.body.division_ids.map(Number).filter(Number.isInteger) : []
+    const studentIds = Array.isArray(req.body?.student_ids) ? req.body.student_ids.map(Number).filter(Number.isInteger) : []
+    const dueDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.body?.due_date || '')) ? String(req.body.due_date) : String(hw.due_date || '').slice(0, 10)
+    const publishAt = String(req.body?.publish_at || '').trim()
+    const notifyParents = req.body?.notify_parents !== false
+    const isScheduled = publishAt && publishAt > new Date().toISOString().slice(0, 10)
+    const status = isScheduled ? 'Scheduled' : 'Assigned'
+    if (divisionIds.length === 0 && studentIds.length === 0) {
+      return res.status(400).json({ error: 'Select at least one class/division or student.' })
+    }
+    if (req.user.role === 'Teacher') {
+      const allowedDivs = new Set((await getTeacherDivisionIdsPg(req.user.id)).map(Number))
+      const ctDivs = await pgAll('SELECT division_id FROM class_teacher_assignments WHERE teacher_user_id = $1 AND is_active = TRUE', [req.user.id]).catch(() => [])
+      for (const c of ctDivs) allowedDivs.add(Number(c.division_id))
+      for (const did of divisionIds) {
+        if (!allowedDivs.has(did)) return res.status(403).json({ error: 'Forbidden: you can only assign homework to your allocated classes.' })
+      }
+    }
+    const targetStudentIds = new Set(studentIds)
+    for (const did of divisionIds) {
+      const enrolled = await pgAll("SELECT student_id FROM student_enrollments WHERE division_id = $1 AND status = 'Active'", [did]).catch(() => [])
+      for (const e of enrolled) targetStudentIds.add(Number(e.student_id))
+    }
+    let totalNotified = 0
+    if (notifyParents && !isScheduled && targetStudentIds.size > 0) {
+      const ids = [...targetStudentIds]
+      const ph = ids.map((_, i) => `$${i + 1}`).join(',')
+      const parents = await pgAll(`SELECT DISTINCT parent_user_id FROM parent_students WHERE student_id IN (${ph})`, ids).catch(() => [])
+      for (const p of parents) {
+        try {
+          await pgRun(`
+            INSERT INTO platform_notifications (event_id, recipient_user_id, notif_type, title, body)
+            VALUES (NULL, $1, 'HOMEWORK_ASSIGNED', $2, $3)
+          `, [p.parent_user_id, `Homework Assigned: ${hw.title}`, `Due ${dueDate}`])
+          totalNotified += 1
+        } catch {}
+      }
+    }
+    let created = 0
+    for (const did of divisionIds) {
+      await pgRun(`INSERT INTO homework_assignments (homework_id, division_id, student_id, due_date, publish_at, status, notified_count, assigned_by) VALUES ($1, $2, NULL, $3, $4, $5, $6, $7)`, [hwId, did, dueDate, publishAt, status, totalNotified, req.user.id])
+      created += 1
+    }
+    for (const sid of studentIds) {
+      await pgRun(`INSERT INTO homework_assignments (homework_id, division_id, student_id, due_date, publish_at, status, notified_count, assigned_by) VALUES ($1, NULL, $2, $3, $4, $5, $6, $7)`, [hwId, sid, dueDate, publishAt, status, totalNotified, req.user.id])
+      created += 1
+    }
+    logAudit(req.user.id, 'HOMEWORK_ASSIGN', 'homework_assignments', hwId, `targets=${created} notified=${totalNotified} status=${status}`)
+    return res.status(201).json({ ok: true, created, recipients: targetStudentIds.size, notified: totalNotified, status })
+  }
   const hw = db.prepare('SELECT * FROM homework WHERE id = ?').get(hwId)
   if (!hw) return res.status(404).json({ error: 'Homework not found.' })
 
@@ -1252,16 +1354,40 @@ router.post('/homework/:id/assign', (req, res) => {
   return res.status(201).json({ ok: true, created, recipients: targetStudentIds.size, notified: totalNotified, status })
 })
 
-router.patch('/homework-assignments/:id/cancel', (req, res) => {
+router.patch('/homework-assignments/:id/cancel', async (req, res) => {
   const id = Number(req.params.id)
-  db.prepare("UPDATE homework_assignments SET status = 'Cancelled' WHERE id = ?").run(id)
+  if (isPgConfigured()) {
+    await pgRun("UPDATE homework_assignments SET status = 'Cancelled' WHERE id = $1", [id])
+  } else {
+    db.prepare("UPDATE homework_assignments SET status = 'Cancelled' WHERE id = ?").run(id)
+  }
   logAudit(req.user.id, 'HOMEWORK_ASSIGN_CANCEL', 'homework_assignments', id, 'Cancelled')
   return res.json({ ok: true, id, status: 'Cancelled' })
 })
 
 // Assign / notify parents for a homework assignment
-router.post('/homework/:id/notify', (req, res) => {
+router.post('/homework/:id/notify', async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    const hw = await pgGet(`
+      SELECT h.*, st.label || '-' || d.name AS class_label, sub.name AS subject_name
+      FROM homework h JOIN divisions d ON d.id = h.division_id JOIN standards st ON st.id = d.standard_id JOIN subjects sub ON sub.id = h.subject_id WHERE h.id = $1
+    `, [id])
+    if (!hw) return res.status(404).json({ error: 'Homework not found.' })
+    const parents = await pgAll(`
+      SELECT DISTINCT ps.parent_user_id FROM student_enrollments se JOIN parent_students ps ON ps.student_id = se.student_id
+      WHERE se.division_id = $1 AND se.status = 'Active'
+    `, [hw.division_id]).catch(() => [])
+    let notified = 0
+    for (const p of parents) {
+      try {
+        await pgRun(`INSERT INTO platform_notifications (event_id, recipient_user_id, notif_type, title, body) VALUES (NULL, $1, 'HOMEWORK_ASSIGNED', $2, $3)`, [p.parent_user_id, `New Homework: ${hw.title}`, `${hw.class_label} · ${hw.subject_name} — Due ${String(hw.due_date || '').slice(0, 10)}`])
+        notified += 1
+      } catch {}
+    }
+    logAudit(req.user.id, 'HOMEWORK_NOTIFY', 'homework', id, `notified=${notified}`)
+    return res.json({ ok: true, notified })
+  }
   const hw = db.prepare(`
     SELECT h.*, st.label || '-' || d.name AS class_label, sub.name AS subject_name
     FROM homework h
@@ -1292,7 +1418,39 @@ router.post('/homework/:id/notify', (req, res) => {
 })
 
 // Pending Submissions Tracker
-router.get('/homework/pending', (req, res) => {
+router.get('/homework/pending', async (req, res) => {
+  if (isPgConfigured()) {
+    const hwRows = await pgAll(`
+      SELECT h.id AS homework_id, h.title, h.due_date, h.division_id,
+             st.label || '-' || d.name AS class_label, sub.name AS subject_name
+      FROM homework h JOIN divisions d ON d.id = h.division_id JOIN standards st ON st.id = d.standard_id JOIN subjects sub ON sub.id = h.subject_id
+      WHERE h.teacher_user_id = $1 AND COALESCE(h.status, 'Published') = 'Published' ORDER BY h.due_date ASC
+    `, [req.user.id]).catch(() => [])
+    const today = new Date().toISOString().slice(0, 10)
+    const items = []
+    for (const hw of hwRows) {
+      const enrolled = await pgAll(`
+        SELECT s.id AS student_id, s.full_name AS student_name, s.reg_no
+        FROM student_enrollments se JOIN students s ON s.id = se.student_id
+        WHERE se.division_id = $1 AND se.status = 'Active' AND s.status = 'Active'
+      `, [hw.division_id]).catch(() => [])
+      for (const stu of enrolled) {
+        const sub = await pgGet('SELECT id, status, submitted_at, teacher_feedback FROM homework_submissions WHERE homework_id = $1 AND student_id = $2 LIMIT 1', [hw.homework_id, stu.student_id]).catch(() => null)
+        const dueStr = String(hw.due_date || '').slice(0, 10)
+        const derivedStatus = !sub
+          ? (dueStr < today ? 'Late / Not Submitted' : 'Not Submitted')
+          : (sub.status === 'Evaluated' ? 'Evaluated' : 'Awaiting Evaluation')
+        if (derivedStatus !== 'Evaluated') {
+          items.push({
+            homework_id: hw.homework_id, title: hw.title, class_label: hw.class_label, subject_name: hw.subject_name,
+            due_date: dueStr, student_id: stu.student_id, student_name: stu.student_name, reg_no: stu.reg_no,
+            submission_id: sub?.id || null, status: derivedStatus, teacher_feedback: sub?.teacher_feedback || '',
+          })
+        }
+      }
+    }
+    return res.json({ items })
+  }
   const hwRows = db.prepare(`
     SELECT h.id AS homework_id, h.title, h.due_date, h.division_id,
            st.label || '-' || d.name AS class_label, sub.name AS subject_name
@@ -1339,12 +1497,28 @@ router.get('/homework/pending', (req, res) => {
 })
 
 // Save Homework Feedback (+ AI encouraging suggestion helper)
-router.post('/homework/feedback', (req, res) => {
+router.post('/homework/feedback', async (req, res) => {
   const hwId = Number(req.body?.homework_id)
   const sid = Number(req.body?.student_id)
   const feedback = String(req.body?.feedback || '').trim().slice(0, 600)
   if (!Number.isInteger(hwId) || !Number.isInteger(sid) || !feedback) {
     return res.status(400).json({ error: 'Homework, student, and feedback text are required.' })
+  }
+  if (isPgConfigured()) {
+    const existing = await pgGet('SELECT id FROM homework_submissions WHERE homework_id = $1 AND student_id = $2 LIMIT 1', [hwId, sid])
+    if (existing) {
+      await pgRun("UPDATE homework_submissions SET teacher_feedback = $1, status = 'Evaluated' WHERE id = $2", [feedback, existing.id])
+    } else {
+      await pgRun("INSERT INTO homework_submissions (homework_id, student_id, submission_text, teacher_feedback, status) VALUES ($1, $2, '', $3, 'Evaluated')", [hwId, sid, feedback])
+    }
+    const parents = await pgAll('SELECT parent_user_id FROM parent_students WHERE student_id = $1', [sid]).catch(() => [])
+    for (const p of parents) {
+      try {
+        await pgRun(`INSERT INTO platform_notifications (event_id, recipient_user_id, notif_type, title, body) VALUES (NULL, $1, 'HOMEWORK_FEEDBACK', 'Homework Feedback Shared', $2)`, [p.parent_user_id, feedback])
+      } catch {}
+    }
+    logAudit(req.user.id, 'HOMEWORK_FEEDBACK', 'homework_submissions', hwId, `student=${sid}`)
+    return res.json({ ok: true })
   }
   const existing = db.prepare('SELECT id FROM homework_submissions WHERE homework_id = ? AND student_id = ? LIMIT 1').get(hwId, sid)
   if (existing) {
@@ -1367,8 +1541,34 @@ router.post('/homework/feedback', (req, res) => {
 })
 
 // Homework Reports Summary
-router.get('/homework/reports', (req, res) => {
+router.get('/homework/reports', async (req, res) => {
   const tid = req.user.id
+  if (isPgConfigured()) {
+    const total_assigned = Number((await pgGet('SELECT COUNT(*) AS c FROM homework WHERE teacher_user_id = $1', [tid]).catch(() => null))?.c || 0)
+    const drafts = Number((await pgGet("SELECT COUNT(*) AS c FROM homework WHERE teacher_user_id = $1 AND status = 'Draft'", [tid]).catch(() => null))?.c || 0)
+    const published = Number((await pgGet("SELECT COUNT(*) AS c FROM homework WHERE teacher_user_id = $1 AND COALESCE(status, 'Published') = 'Published'", [tid]).catch(() => null))?.c || 0)
+    const cancelled = Number((await pgGet("SELECT COUNT(*) AS c FROM homework WHERE teacher_user_id = $1 AND status = 'Cancelled'", [tid]).catch(() => null))?.c || 0)
+    const submitted = Number((await pgGet(`SELECT COUNT(*) AS c FROM homework_submissions hs JOIN homework h ON h.id = hs.homework_id WHERE h.teacher_user_id = $1`, [tid]).catch(() => null))?.c || 0)
+    const evaluated = Number((await pgGet(`SELECT COUNT(*) AS c FROM homework_submissions hs JOIN homework h ON h.id = hs.homework_id WHERE h.teacher_user_id = $1 AND hs.status = 'Evaluated'`, [tid]).catch(() => null))?.c || 0)
+    const by_class = await pgAll(`
+      SELECT st.label || '-' || d.name AS class_label, COUNT(h.id)::int AS homework_count,
+             COALESCE(SUM((SELECT COUNT(*) FROM homework_submissions hs WHERE hs.homework_id = h.id)), 0)::int AS submissions
+      FROM homework h JOIN divisions d ON d.id = h.division_id JOIN standards st ON st.id = d.standard_id
+      WHERE h.teacher_user_id = $1 GROUP BY h.division_id, st.label, d.name
+    `, [tid]).catch(() => [])
+    const by_subject = await pgAll(`
+      SELECT sub.name AS subject_name, COUNT(h.id)::int AS homework_count
+      FROM homework h JOIN subjects sub ON sub.id = h.subject_id
+      WHERE h.teacher_user_id = $1 GROUP BY h.subject_id, sub.name
+    `, [tid]).catch(() => [])
+    const activeYear = (await pgGet('SELECT name FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.name || '2026-27'
+    return res.json({
+      school_name: 'School ERP', academic_year: activeYear,
+      generated_at: new Date().toISOString().replace('T', ' ').slice(0, 19),
+      kpis: { total_assigned, drafts, published, cancelled, submitted, evaluated },
+      by_class, by_subject,
+    })
+  }
   const total_assigned = db.prepare('SELECT COUNT(*) AS c FROM homework WHERE teacher_user_id = ?').get(tid).c
   const drafts = db.prepare("SELECT COUNT(*) AS c FROM homework WHERE teacher_user_id = ? AND status = 'Draft'").get(tid).c
   const published = db.prepare("SELECT COUNT(*) AS c FROM homework WHERE teacher_user_id = ? AND COALESCE(status, 'Published') = 'Published'").get(tid).c
@@ -1411,18 +1611,24 @@ router.get('/homework/reports', (req, res) => {
 })
 
 // Change Own Password (validates current password + policy)
-router.post('/change-password', (req, res) => {
+router.post('/change-password', async (req, res) => {
   const currentPassword = String(req.body?.current_password || '')
   const newPassword = String(req.body?.new_password || '')
-  const raw = db.prepare('SELECT id, password_hash FROM users WHERE id = ?').get(req.user.id)
+  const raw = isPgConfigured()
+    ? await pgGet('SELECT id, password_hash FROM users WHERE id = $1', [req.user.id])
+    : db.prepare('SELECT id, password_hash FROM users WHERE id = ?').get(req.user.id)
   if (!raw || !verifyPassword(currentPassword, raw.password_hash)) {
     return res.status(400).json({ error: 'Current password is incorrect.' })
   }
   const policyErr = validatePasswordPolicy(newPassword)
   if (policyErr) return res.status(400).json({ error: policyErr })
 
-  db.prepare('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?')
-    .run(hashPassword(newPassword), req.user.id)
+  if (isPgConfigured()) {
+    await pgRun('UPDATE users SET password_hash = $1, token_version = COALESCE(token_version, 1) + 1 WHERE id = $2', [hashPassword(newPassword), req.user.id])
+  } else {
+    db.prepare('UPDATE users SET password_hash = ?, token_version = token_version + 1 WHERE id = ?')
+      .run(hashPassword(newPassword), req.user.id)
+  }
   logAudit(req.user.id, 'PASSWORD_CHANGED', 'users', req.user.id, 'Self-service password change')
   return res.json({ ok: true, message: 'Password updated successfully.' })
 })
