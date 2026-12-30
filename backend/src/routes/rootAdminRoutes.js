@@ -66,12 +66,26 @@ router.get('/role-templates', async (_req, res) => {
   return res.json({ role_templates })
 })
 
-router.post('/role-templates', (req, res) => {
+router.post('/role-templates', async (req, res) => {
   const name = String(req.body?.name || '').trim().slice(0, 60)
   const department = String(req.body?.department || '').trim().slice(0, 80)
   const description = String(req.body?.description || '').trim().slice(0, 240)
   if (name.length < 2 || department.length < 2) {
     return res.status(400).json({ error: 'Role name and department are required.' })
+  }
+  if (isPgConfigured()) {
+    const dup = await pgGet('SELECT id FROM sub_admin_role_templates WHERE LOWER(name) = LOWER($1)', [name])
+    if (dup) return res.status(409).json({ error: 'A role template with this name already exists.' })
+    const r = await pgGet('INSERT INTO sub_admin_role_templates (name, department, description, created_by) VALUES ($1, $2, $3, $4) RETURNING id', [name, department, description, req.user.id])
+    const tid = Number(r?.id)
+    for (const p of (Array.isArray(req.body?.permissions) ? [...new Set(req.body.permissions)] : [])) {
+      await pgQuery('INSERT INTO sub_admin_role_template_permissions (template_id, permission_key) VALUES ($1, $2) ON CONFLICT DO NOTHING', [tid, String(p)])
+    }
+    for (const s of (Array.isArray(req.body?.allowed_sections) ? [...new Set(req.body.allowed_sections)] : [])) {
+      await pgQuery('INSERT INTO sub_admin_role_template_sections (template_id, section_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [tid, String(s)])
+    }
+    logAudit(req.user.id, 'ROLE_TEMPLATE_CREATED', 'sub_admin_role_templates', tid, `${name} (${department})`)
+    return res.status(201).json({ role_templates: await listRoleTemplatesPg() })
   }
   if (db.prepare('SELECT id FROM sub_admin_role_templates WHERE LOWER(name) = LOWER(?)').get(name)) {
     return res.status(409).json({ error: 'A role template with this name already exists.' })
@@ -86,9 +100,30 @@ router.post('/role-templates', (req, res) => {
   return res.status(201).json({ role_templates: listRoleTemplates() })
 })
 
-router.patch('/role-templates/:id', (req, res) => {
+router.patch('/role-templates/:id', async (req, res) => {
   const tid = Number(req.params.id)
   if (!Number.isInteger(tid)) return res.status(400).json({ error: 'Invalid role template id.' })
+  if (isPgConfigured()) {
+    const existing = await pgGet('SELECT * FROM sub_admin_role_templates WHERE id = $1', [tid])
+    if (!existing) return res.status(404).json({ error: 'Role template not found.' })
+    const name = req.body?.name !== undefined ? String(req.body.name).trim().slice(0, 60) : existing.name
+    const department = req.body?.department !== undefined ? String(req.body.department).trim().slice(0, 80) : existing.department
+    const description = req.body?.description !== undefined ? String(req.body.description).trim().slice(0, 240) : existing.description
+    if (name.length < 2 || department.length < 2) return res.status(400).json({ error: 'Role name and department are required.' })
+    const clash = await pgGet('SELECT id FROM sub_admin_role_templates WHERE LOWER(name) = LOWER($1) AND id != $2', [name, tid])
+    if (clash) return res.status(409).json({ error: 'Another role template already uses this name.' })
+    await pgQuery('UPDATE sub_admin_role_templates SET name = $1, department = $2, description = $3 WHERE id = $4', [name, department, description, tid])
+    if (Array.isArray(req.body?.permissions)) {
+      await pgQuery('DELETE FROM sub_admin_role_template_permissions WHERE template_id = $1', [tid])
+      for (const p of [...new Set(req.body.permissions)]) await pgQuery('INSERT INTO sub_admin_role_template_permissions (template_id, permission_key) VALUES ($1, $2) ON CONFLICT DO NOTHING', [tid, String(p)])
+    }
+    if (Array.isArray(req.body?.allowed_sections)) {
+      await pgQuery('DELETE FROM sub_admin_role_template_sections WHERE template_id = $1', [tid])
+      for (const s of [...new Set(req.body.allowed_sections)]) await pgQuery('INSERT INTO sub_admin_role_template_sections (template_id, section_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [tid, String(s)])
+    }
+    logAudit(req.user.id, 'ROLE_TEMPLATE_UPDATED', 'sub_admin_role_templates', tid, `${name} (${department})`)
+    return res.json({ role_templates: await listRoleTemplatesPg() })
+  }
   const existing = db.prepare('SELECT * FROM sub_admin_role_templates WHERE id = ?').get(tid)
   if (!existing) return res.status(404).json({ error: 'Role template not found.' })
 
@@ -108,9 +143,18 @@ router.patch('/role-templates/:id', (req, res) => {
   return res.json({ role_templates: listRoleTemplates() })
 })
 
-router.delete('/role-templates/:id', (req, res) => {
+router.delete('/role-templates/:id', async (req, res) => {
   const tid = Number(req.params.id)
   if (!Number.isInteger(tid)) return res.status(400).json({ error: 'Invalid role template id.' })
+  if (isPgConfigured()) {
+    const existing = await pgGet('SELECT name FROM sub_admin_role_templates WHERE id = $1', [tid])
+    await pgQuery('UPDATE users SET role_template_id = NULL WHERE role_template_id = $1', [tid]).catch(() => {})
+    await pgQuery('DELETE FROM sub_admin_role_template_permissions WHERE template_id = $1', [tid])
+    await pgQuery('DELETE FROM sub_admin_role_template_sections WHERE template_id = $1', [tid])
+    await pgQuery('DELETE FROM sub_admin_role_templates WHERE id = $1', [tid])
+    logAudit(req.user.id, 'ROLE_TEMPLATE_DELETED', 'sub_admin_role_templates', tid, existing?.name || '')
+    return res.json({ role_templates: await listRoleTemplatesPg() })
+  }
   const existing = db.prepare('SELECT name FROM sub_admin_role_templates WHERE id = ?').get(tid)
   db.prepare('UPDATE users SET role_template_id = NULL WHERE role_template_id = ?').run(tid)
   db.prepare('DELETE FROM sub_admin_role_template_permissions WHERE template_id = ?').run(tid)
@@ -121,9 +165,26 @@ router.delete('/role-templates/:id', (req, res) => {
 })
 
 // Duplicate a custom role template
-router.post('/role-templates/:id/duplicate', (req, res) => {
+router.post('/role-templates/:id/duplicate', async (req, res) => {
   const tid = Number(req.params.id)
   if (!Number.isInteger(tid)) return res.status(400).json({ error: 'Invalid role template id.' })
+  if (isPgConfigured()) {
+    const src = await pgGet('SELECT * FROM sub_admin_role_templates WHERE id = $1', [tid])
+    if (!src) return res.status(404).json({ error: 'Role template not found.' })
+    let copyName = `${src.name} (Copy)`
+    let n = 2
+    while (await pgGet('SELECT id FROM sub_admin_role_templates WHERE LOWER(name) = LOWER($1)', [copyName])) {
+      copyName = `${src.name} (Copy ${n})`; n += 1
+    }
+    const r = await pgGet('INSERT INTO sub_admin_role_templates (name, department, description, created_by) VALUES ($1, $2, $3, $4) RETURNING id', [copyName, src.department, src.description, req.user.id])
+    const newId = Number(r?.id)
+    const perms = await pgAll('SELECT permission_key FROM sub_admin_role_template_permissions WHERE template_id = $1', [tid])
+    const secs = await pgAll('SELECT section_id FROM sub_admin_role_template_sections WHERE template_id = $1', [tid])
+    for (const x of perms) await pgQuery('INSERT INTO sub_admin_role_template_permissions (template_id, permission_key) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newId, x.permission_key])
+    for (const x of secs) await pgQuery('INSERT INTO sub_admin_role_template_sections (template_id, section_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newId, x.section_id])
+    logAudit(req.user.id, 'ROLE_TEMPLATE_DUPLICATED', 'sub_admin_role_templates', newId, `Cloned from ${src.name} -> ${copyName}`)
+    return res.status(201).json({ id: newId, name: copyName, role_templates: await listRoleTemplatesPg() })
+  }
   const src = db.prepare('SELECT * FROM sub_admin_role_templates WHERE id = ?').get(tid)
   if (!src) return res.status(404).json({ error: 'Role template not found.' })
 
@@ -147,9 +208,30 @@ router.post('/role-templates/:id/duplicate', (req, res) => {
 })
 
 // Assign a role template to multiple Sub Admins at once
-router.post('/role-templates/:id/assign', (req, res) => {
+router.post('/role-templates/:id/assign', async (req, res) => {
   const tid = Number(req.params.id)
   if (!Number.isInteger(tid)) return res.status(400).json({ error: 'Invalid role template id.' })
+  if (isPgConfigured()) {
+    const tpl = await pgGet('SELECT * FROM sub_admin_role_templates WHERE id = $1', [tid])
+    if (!tpl) return res.status(404).json({ error: 'Role template not found.' })
+    const userIds = Array.isArray(req.body?.user_ids) ? [...new Set(req.body.user_ids.map(Number).filter(Number.isInteger))] : []
+    if (userIds.length === 0) return res.status(400).json({ error: 'Select at least one Sub Admin account to assign.' })
+    const perms = (await pgAll('SELECT permission_key FROM sub_admin_role_template_permissions WHERE template_id = $1', [tid])).map((x) => x.permission_key)
+    const secs = (await pgAll('SELECT section_id FROM sub_admin_role_template_sections WHERE template_id = $1', [tid])).map((x) => x.section_id)
+    let assigned = 0
+    for (const uid of userIds) {
+      const u = await pgGet("SELECT u.id FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 AND r.name = 'Admin' AND COALESCE(u.is_root_admin, FALSE) = FALSE", [uid])
+      if (!u) continue
+      await pgQuery('UPDATE users SET role_template_id = $1 WHERE id = $2', [tid, uid]).catch(() => {})
+      await pgQuery('DELETE FROM sub_admin_permissions WHERE user_id = $1', [uid])
+      for (const p of perms) await pgQuery('INSERT INTO sub_admin_permissions (user_id, permission_key) VALUES ($1, $2) ON CONFLICT DO NOTHING', [uid, p])
+      await pgQuery('DELETE FROM sub_admin_sections WHERE user_id = $1', [uid])
+      for (const s of secs) await pgQuery('INSERT INTO sub_admin_sections (user_id, section_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [uid, s])
+      assigned += 1
+    }
+    logAudit(req.user.id, 'ROLE_TEMPLATE_ASSIGNED_BULK', 'sub_admin_role_templates', tid, `Assigned "${tpl.name}" to ${assigned} Sub Admin(s)`)
+    return res.json({ ok: true, assigned, role_templates: await listRoleTemplatesPg() })
+  }
   const tpl = db.prepare('SELECT * FROM sub_admin_role_templates WHERE id = ?').get(tid)
   if (!tpl) return res.status(404).json({ error: 'Role template not found.' })
 
@@ -209,9 +291,20 @@ router.get('/scope-catalog', async (_req, res) => {
   return res.json(getScopeCatalog())
 })
 
-router.get('/sub-admins/:id/permissions', (req, res) => {
+router.get('/sub-admins/:id/permissions', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+  if (isPgConfigured()) {
+    const target = await pgGet(`SELECT u.id, u.full_name, u.email, u.is_root_admin, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [targetId])
+    if (!target || target.role_name !== 'Admin') return res.status(404).json({ error: 'Sub Admin account not found.' })
+    const rows = await pgAll('SELECT * FROM sub_admin_module_permissions WHERE user_id = $1', [targetId]).catch(() => [])
+    const matrix = {}
+    for (const r of rows) {
+      const k = r.module_name || r.module_key
+      if (k) matrix[k] = { view: Boolean(r.can_view), add: Boolean(r.can_add), edit: Boolean(r.can_edit), delete: Boolean(r.can_delete), approve: Boolean(r.can_approve) }
+    }
+    return res.json({ user: target, matrix, scopes: { all_standards: true, all_divisions: true, all_subjects: true, all_academic_years: true, all_departments: true, standard_ids: [], division_ids: [], subject_ids: [], academic_year_ids: [], department_names: [], can_export_reports: Boolean(target.is_root_admin), can_approve_publish_content: Boolean(target.is_root_admin), can_access_financials: Boolean(target.is_root_admin) } })
+  }
   const target = db.prepare(`
     SELECT u.id, u.full_name, u.email, u.is_root_admin, r.name AS role_name
     FROM users u JOIN roles r ON r.id = u.role_id
@@ -226,9 +319,26 @@ router.get('/sub-admins/:id/permissions', (req, res) => {
   })
 })
 
-router.put('/sub-admins/:id/permissions', (req, res) => {
+router.put('/sub-admins/:id/permissions', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+  if (isPgConfigured()) {
+    const target = await pgGet(`SELECT u.id, u.email, u.is_root_admin, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [targetId])
+    if (!target || target.role_name !== 'Admin') return res.status(404).json({ error: 'Sub Admin account not found.' })
+    if (target.is_root_admin === true) return res.status(403).json({ error: 'System-protected Root Admin always retains full permissions.' })
+    const matrix = req.body?.matrix && typeof req.body.matrix === 'object' ? req.body.matrix : {}
+    await pgQuery('DELETE FROM sub_admin_module_permissions WHERE user_id = $1', [targetId]).catch(() => {})
+    for (const [modKey, perms] of Object.entries(matrix)) {
+      if (!perms || typeof perms !== 'object') continue
+      await pgQuery(
+        `INSERT INTO sub_admin_module_permissions (user_id, module_name, can_view, can_add, can_edit, can_delete, can_approve)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [targetId, modKey, Boolean(perms.view), Boolean(perms.add), Boolean(perms.edit), Boolean(perms.delete), Boolean(perms.approve)]
+      ).catch(() => {})
+    }
+    logAudit(req.user.id, 'SUB_ADMIN_PERMISSIONS_UPDATED', 'users', targetId, target.email)
+    return res.json({ ok: true, matrix, scopes: req.body?.scopes || {} })
+  }
   if (isRootAdminUser(targetId)) {
     return res.status(403).json({ error: 'System-protected Root Admin always retains full permissions.' })
   }
@@ -319,9 +429,26 @@ router.get('/users', async (req, res) => {
 })
 
 // View complete Sub Admin profile (details + permissions + sections + recent activity)
-router.get('/sub-admins/:id', (req, res) => {
+router.get('/sub-admins/:id', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+  if (isPgConfigured()) {
+    const u = await pgGet(`
+      SELECT u.id, u.email, u.username, u.full_name, u.phone,
+             COALESCE(dep.name, '') AS department, COALESCE(dg.name, '') AS designation, u.employee_id,
+             u.account_status, u.is_active, u.is_root_admin, u.created_at, r.name AS role_name
+      FROM users u JOIN roles r ON r.id = u.role_id
+      LEFT JOIN departments dep ON dep.id = u.department_id
+      LEFT JOIN designations dg ON dg.id = u.designation_id
+      WHERE u.id = $1
+    `, [targetId])
+    if (!u || u.role_name !== 'Admin') return res.status(404).json({ error: 'Admin account not found.' })
+    const permissions = (await pgAll('SELECT permission_key FROM sub_admin_permissions WHERE user_id = $1 ORDER BY permission_key', [targetId]).catch(() => [])).map((x) => x.permission_key)
+    const allowed_sections = (await pgAll('SELECT section_id FROM sub_admin_sections WHERE user_id = $1 ORDER BY section_id', [targetId]).catch(() => [])).map((x) => x.section_id)
+    const pendingInvite = await pgGet('SELECT expires_at, created_at FROM account_invitations WHERE user_id = $1 AND used_at IS NULL ORDER BY id DESC LIMIT 1', [targetId]).catch(() => null)
+    const recentActivity = await pgAll('SELECT id, action, entity_type, entity_id, details, created_at FROM audit_logs WHERE user_id = $1 ORDER BY id DESC LIMIT 10', [targetId]).catch(() => [])
+    return res.json({ profile: { ...u, permissions, allowed_sections, pending_invite: pendingInvite || null, recent_activity: recentActivity } })
+  }
   const u = db.prepare(`
     SELECT u.id, u.email, u.username, u.full_name, u.phone,
            u.department, u.designation, u.employee_id, u.profile_photo_url,
@@ -358,7 +485,7 @@ router.get('/sub-admins/:id', (req, res) => {
 })
 
 // Create Sub Admin account via secure one-time invitation (Root Admin never sets or knows their password)
-router.post('/sub-admins', (req, res) => {
+router.post('/sub-admins', async (req, res) => {
   const email = String(req.body?.email || '').trim().toLowerCase()
   const username = String(req.body?.username || email).trim().toLowerCase().slice(0, 80)
   const fullName = String(req.body?.full_name || '').trim()
@@ -377,6 +504,36 @@ router.post('/sub-admins', (req, res) => {
 
   if (!email.includes('@') || fullName.length < 2) {
     return res.status(400).json({ error: 'Valid full name and email address are required.' })
+  }
+  if (isPgConfigured()) {
+    if (await pgGet('SELECT id FROM users WHERE LOWER(email) = $1', [email])) {
+      return res.status(409).json({ error: 'An account with this email already exists.' })
+    }
+    if (username && await pgGet("SELECT id FROM users WHERE LOWER(COALESCE(username, '')) = $1", [username])) {
+      return res.status(409).json({ error: 'This username is already taken.' })
+    }
+    const adminRoleId = (await pgGet("SELECT id FROM roles WHERE name = 'Admin'"))?.id
+    const unusableSecret = crypto.randomBytes(48).toString('base64url')
+    const r = await pgGet(
+      `INSERT INTO users (email, username, full_name, role_id, password_hash, phone, employee_id, account_status, is_active, is_root_admin, token_version)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 'Inactive', FALSE, FALSE, 1) RETURNING id`,
+      [email, username, fullName, adminRoleId, hashPassword(unusableSecret), phone, employeeId]
+    )
+    const newId = Number(r?.id)
+    for (const p of [...new Set(permissions)]) await pgQuery('INSERT INTO sub_admin_permissions (user_id, permission_key) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newId, String(p)]).catch(() => {})
+    for (const s of [...new Set(allowedSections)]) await pgQuery('INSERT INTO sub_admin_sections (user_id, section_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [newId, String(s)]).catch(() => {})
+    const rawToken = crypto.randomBytes(32).toString('base64url')
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex')
+    const expiresAt = new Date(Date.now() + 48 * 3600 * 1000).toISOString()
+    await pgQuery('INSERT INTO account_invitations (user_id, token_hash, expires_at, invited_by) VALUES ($1, $2, $3, $4)', [newId, tokenHash, expiresAt, req.user.id])
+    const inviteLink = `${req.protocol}://${req.get('host')}/?invite=${rawToken}`
+    logAudit(req.user.id, 'SUB_ADMIN_INVITED', 'users', newId, `${email} dept=${department || '-'}`)
+    return res.status(201).json({
+      id: newId, email, username, full_name: fullName, phone, department, designation, employee_id: employeeId,
+      profile_photo_url: profilePhotoUrl, account_status: requestedStatus, is_active: false, role: 'Admin', is_root_admin: false,
+      permissions, allowed_sections: allowedSections,
+      invitation: { link: inviteLink, expires_at: expiresAt, delivery_mode: process.env.SMTP_HOST ? 'email' : 'local_link' },
+    })
   }
   if (db.prepare('SELECT id FROM users WHERE LOWER(email) = ?').get(email)) {
     return res.status(409).json({ error: 'An account with this email already exists.' })
@@ -439,9 +596,32 @@ router.post('/sub-admins', (req, res) => {
 })
 
 // Edit Sub Admin details, permissions, and dashboard sections
-router.patch('/sub-admins/:id', (req, res) => {
+router.patch('/sub-admins/:id', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+  if (isPgConfigured()) {
+    const target = await pgGet(`SELECT u.id, u.email, u.username, u.full_name, u.phone, u.employee_id, u.account_status, u.is_active, u.is_root_admin, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1`, [targetId])
+    if (!target || target.role_name !== 'Admin') return res.status(404).json({ error: 'Sub Admin account not found.' })
+    if (target.is_root_admin === true) return res.status(403).json({ error: 'System-protected Root Admin cannot be modified here.' })
+    const fullName = req.body?.full_name !== undefined ? String(req.body.full_name).trim() : target.full_name
+    const email = req.body?.email !== undefined ? String(req.body.email).trim().toLowerCase() : target.email
+    const username = req.body?.username !== undefined ? String(req.body.username).trim().toLowerCase().slice(0, 80) : (target.username || email)
+    const phone = req.body?.phone !== undefined ? String(req.body.phone).trim().slice(0, 20) : target.phone
+    const employeeId = req.body?.employee_id !== undefined ? String(req.body.employee_id).trim().slice(0, 40) : (target.employee_id || '')
+    const isActive = req.body?.account_status === 'Active' ? true : (req.body?.account_status ? false : Boolean(target.is_active))
+    const accountStatus = isActive ? 'Active' : 'Inactive'
+    await pgQuery(`UPDATE users SET full_name = $1, email = $2, username = $3, phone = $4, employee_id = $5, account_status = $6, is_active = $7 WHERE id = $8`, [fullName, email, username, phone, employeeId, accountStatus, isActive, targetId])
+    if (Array.isArray(req.body?.permissions)) {
+      await pgQuery('DELETE FROM sub_admin_permissions WHERE user_id = $1', [targetId]).catch(() => {})
+      for (const p of [...new Set(req.body.permissions)]) await pgQuery('INSERT INTO sub_admin_permissions (user_id, permission_key) VALUES ($1, $2) ON CONFLICT DO NOTHING', [targetId, String(p)]).catch(() => {})
+    }
+    if (Array.isArray(req.body?.allowed_sections)) {
+      await pgQuery('DELETE FROM sub_admin_sections WHERE user_id = $1', [targetId]).catch(() => {})
+      for (const s of [...new Set(req.body.allowed_sections)]) await pgQuery('INSERT INTO sub_admin_sections (user_id, section_id) VALUES ($1, $2) ON CONFLICT DO NOTHING', [targetId, String(s)]).catch(() => {})
+    }
+    logAudit(req.user.id, 'SUB_ADMIN_UPDATED', 'users', targetId, `${email} status=${accountStatus}`)
+    return res.json({ ok: true, id: targetId, full_name: fullName, email, username, phone, employee_id: employeeId, account_status: accountStatus, is_active: isActive })
+  }
   if (isRootAdminUser(targetId)) {
     logAudit(req.user.id, 'ROOT_ADMIN_PROTECT_BLOCKED', 'users', targetId, 'Blocked attempt to edit Root Admin via Sub Admin endpoint')
     return res.status(403).json({ error: 'System-protected Root Admin cannot be modified here.' })
@@ -521,9 +701,24 @@ router.patch('/sub-admins/:id', (req, res) => {
 })
 
 // Reset Access: sends a secure one-time recovery/password-setup link (Root Admin never sees password) & revokes live sessions
-router.post('/sub-admins/:id/reset-access', (req, res) => {
+router.post('/sub-admins/:id/reset-access', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+  if (isPgConfigured()) {
+    const target = await pgGet('SELECT id, email, full_name, is_root_admin FROM users WHERE id = $1', [targetId])
+    if (!target) return res.status(404).json({ error: 'Account not found.' })
+    if (target.is_root_admin === true) return res.status(403).json({ error: 'Use environment config to manage Root Admin credentials.' })
+    const rawToken = crypto.randomBytes(32).toString('base64url')
+    const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex')
+    const expiresAt = new Date(Date.now() + 48 * 3600 * 1000).toISOString()
+    await pgQuery('DELETE FROM account_invitations WHERE user_id = $1 AND used_at IS NULL', [targetId]).catch(() => {})
+    await pgQuery('INSERT INTO account_invitations (user_id, token_hash, expires_at, invited_by) VALUES ($1, $2, $3, $4)', [targetId, tokenHash, expiresAt, req.user.id])
+    await pgQuery("UPDATE users SET account_status = 'Inactive', is_active = FALSE, token_version = COALESCE(token_version, 1) + 1 WHERE id = $1", [targetId])
+    await pgQuery('UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [targetId]).catch(() => {})
+    const inviteLink = `${req.protocol}://${req.get('host')}/?invite=${rawToken}`
+    logAudit(req.user.id, 'SUB_ADMIN_ACCESS_RESET', 'users', targetId, `Recovery link issued & sessions revoked for ${target.email}`)
+    return res.json({ ok: true, email: target.email, invitation: { link: inviteLink, expires_at: expiresAt, delivery_mode: process.env.SMTP_HOST ? 'email' : 'local_link' }, message: 'Secure recovery link generated and all live sessions revoked.' })
+  }
   if (isRootAdminUser(targetId)) {
     return res.status(403).json({ error: 'Use environment config to manage Root Admin credentials.' })
   }
@@ -554,16 +749,26 @@ router.post('/sub-admins/:id/reset-access', (req, res) => {
 })
 
 // Suspend account for security reasons (blocks login + forces logout from all devices)
-router.post('/sub-admins/:id/suspend', (req, res) => {
+router.post('/sub-admins/:id/suspend', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+  const reason = String(req.body?.reason || 'Suspended by Root Admin for security review.').trim().slice(0, 250)
+  if (isPgConfigured()) {
+    const target = await pgGet('SELECT id, email, is_root_admin FROM users WHERE id = $1', [targetId])
+    if (!target) return res.status(404).json({ error: 'Account not found.' })
+    if (target.is_root_admin === true) return res.status(403).json({ error: 'System-protected Root Admin cannot be suspended.' })
+    await pgQuery("UPDATE users SET account_status = 'Suspended', is_active = FALSE, token_version = COALESCE(token_version, 1) + 1 WHERE id = $1", [targetId])
+    await pgQuery('UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [targetId]).catch(() => {})
+    await pgQuery('DELETE FROM account_invitations WHERE user_id = $1 AND used_at IS NULL', [targetId]).catch(() => {})
+    logAudit(req.user.id, 'SUB_ADMIN_SUSPENDED', 'users', targetId, `${target.email} reason=${reason}`)
+    return res.json({ ok: true, account_status: 'Suspended', reason })
+  }
   if (isRootAdminUser(targetId)) {
     return res.status(403).json({ error: 'System-protected Root Admin cannot be suspended.' })
   }
   const target = db.prepare('SELECT id, email FROM users WHERE id = ?').get(targetId)
   if (!target) return res.status(404).json({ error: 'Account not found.' })
 
-  const reason = String(req.body?.reason || 'Suspended by Root Admin for security review.').trim().slice(0, 250)
   db.prepare(`
     UPDATE users
     SET account_status = 'Suspended', is_active = 0, suspension_reason = ?, suspended_at = datetime('now'), token_version = token_version + 1
