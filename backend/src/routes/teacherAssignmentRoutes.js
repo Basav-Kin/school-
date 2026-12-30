@@ -1,5 +1,6 @@
 import { Router } from 'express'
 import { db } from '../db.js'
+import { isPgConfigured, pgAll, pgGet } from '../pgDb.js'
 import { logAudit, requireAuth, requireModulePermission, requireRole } from '../auth.js'
 
 export function initTeacherAssignments() {
@@ -70,7 +71,66 @@ const router = Router()
 router.use(requireAuth)
 
 // Teacher-facing: own combined responsibilities dashboard (Subject Teacher + Class Teacher in one login)
-router.get('/my-dashboard', requireRole('Teacher', 'Admin'), (req, res) => {
+router.get('/my-dashboard', requireRole('Teacher', 'Admin'), async (req, res) => {
+  if (isPgConfigured()) {
+    const ayRow = req.query.academic_year_id
+      ? { id: Number(req.query.academic_year_id) }
+      : await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1')
+    const yearId = ayRow?.id || 1
+    const tid = Number(req.user.id)
+    const subject_assignments = await pgAll(
+      `SELECT ta.id, ta.division_id, ta.subject_id, ta.academic_year_id,
+              st.std_number, st.label AS standard_label, d.name AS division_name,
+              st.label || '-' || d.name AS class_label,
+              sub.name AS subject_name, sub.code AS subject_code,
+              (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = ta.division_id AND se.status = 'Active') AS student_count
+       FROM teacher_assignments ta
+       JOIN divisions d ON d.id = ta.division_id
+       JOIN standards st ON st.id = d.standard_id
+       JOIN subjects sub ON sub.id = ta.subject_id
+       WHERE ta.teacher_user_id = $1 AND ta.academic_year_id = $2 AND COALESCE(ta.is_active, TRUE) = TRUE
+       ORDER BY st.std_number, d.name, sub.name`,
+      [tid, yearId]
+    ).catch(() => [])
+    const class_teacher_of = await pgAll(
+      `SELECT cta.id, cta.division_id, cta.academic_year_id, cta.remarks, cta.assigned_at,
+              st.std_number, st.label AS standard_label, d.name AS division_name,
+              st.label || '-' || d.name AS class_label,
+              (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = cta.division_id AND se.status = 'Active') AS student_count,
+              (SELECT COUNT(*)::int FROM attendance a JOIN attendance_statuses ast ON ast.id = a.status_id WHERE a.division_id = cta.division_id AND a.date = CURRENT_DATE AND ast.name IN ('Present', 'Late', 'Half-day')) AS present_today,
+              (SELECT COUNT(*)::int FROM attendance a WHERE a.division_id = cta.division_id AND a.date = CURRENT_DATE) AS marked_today,
+              (SELECT COUNT(*)::int FROM student_leaves sl JOIN student_enrollments se ON se.student_id = sl.student_id AND se.status = 'Active' WHERE se.division_id = cta.division_id AND sl.status = 'Pending') AS pending_leaves
+       FROM class_teacher_assignments cta
+       JOIN divisions d ON d.id = cta.division_id
+       JOIN standards st ON st.id = d.standard_id
+       WHERE cta.teacher_user_id = $1 AND cta.academic_year_id = $2 AND cta.is_active = TRUE
+       ORDER BY st.std_number, d.name`,
+      [tid, yearId]
+    ).catch(() => [])
+    const divIds = class_teacher_of.map((c) => Number(c.division_id))
+    const class_students = divIds.length > 0
+      ? await pgAll(
+          `SELECT s.id, s.full_name, s.reg_no, se.roll_no,
+                  st.label || '-' || d.name AS class_label,
+                  (SELECT ROUND(AVG(em.marks_obtained::numeric / NULLIF(em.max_marks, 0) * 100), 1)::float8 FROM exam_marks em WHERE em.student_id = s.id) AS avg_exam_pct
+           FROM student_enrollments se
+           JOIN students s ON s.id = se.student_id
+           JOIN divisions d ON d.id = se.division_id
+           JOIN standards st ON st.id = d.standard_id
+           WHERE se.division_id = ANY($1::int[]) AND se.status = 'Active' AND s.status = 'Active'
+           ORDER BY st.std_number, d.name, se.roll_no, s.full_name`,
+          [divIds]
+        ).catch(() => [])
+      : []
+    return res.json({
+      academic_year_id: yearId,
+      is_subject_teacher: subject_assignments.length > 0,
+      is_class_teacher: class_teacher_of.length > 0,
+      subject_assignments,
+      class_teacher_of,
+      class_students,
+    })
+  }
   const yearId = req.query.academic_year_id ? Number(req.query.academic_year_id) : getActiveYearId()
   const tid = req.user.id
 
@@ -131,7 +191,25 @@ router.get('/my-dashboard', requireRole('Teacher', 'Admin'), (req, res) => {
 router.use(requireRole('Admin'))
 
 // Metadata for assignment dropdowns
-router.get('/meta', (_req, res) => {
+router.get('/meta', async (_req, res) => {
+  if (isPgConfigured()) {
+    const academic_years = await pgAll('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC')
+    const teachers = await pgAll(`
+      SELECT u.id, u.full_name, u.email, COALESCE(sp.employee_id, '') AS employee_id, COALESCE(dg.name, 'Teacher') AS designation
+      FROM users u JOIN roles r ON r.id = u.role_id
+      LEFT JOIN staff_profiles sp ON sp.user_id = u.id
+      LEFT JOIN designations dg ON dg.id = sp.designation_id
+      WHERE r.name = 'Teacher' AND u.is_active = TRUE
+      ORDER BY u.full_name
+    `)
+    const divisions = await pgAll(`
+      SELECT d.id, d.standard_id, d.name, st.std_number, st.label || '-' || d.name AS class_label
+      FROM divisions d JOIN standards st ON st.id = d.standard_id
+      ORDER BY st.std_number, d.name
+    `)
+    const subjects = await pgAll('SELECT id, code, name FROM subjects ORDER BY name')
+    return res.json({ academic_years, teachers, divisions, subjects })
+  }
   const academic_years = db.prepare('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC').all()
   const teachers = db.prepare(`
     SELECT u.id, u.full_name, u.email, COALESCE(sp.employee_id, '') AS employee_id, COALESCE(sp.designation, 'Teacher') AS designation
@@ -151,7 +229,46 @@ router.get('/meta', (_req, res) => {
 })
 
 // All Teacher Assignments (both Subject Teacher & Class Teacher)
-router.get('/all', (req, res) => {
+router.get('/all', async (req, res) => {
+  if (isPgConfigured()) {
+    const ayRow = req.query.academic_year_id
+      ? { id: Number(req.query.academic_year_id) }
+      : await pgGet('SELECT id FROM academic_years WHERE is_active = TRUE ORDER BY id DESC LIMIT 1')
+    const yearId = ayRow?.id || 1
+    const subject_assignments = await pgAll(
+      `SELECT ta.id, ta.teacher_user_id, ta.academic_year_id, ta.division_id, ta.subject_id,
+              COALESCE(ta.is_active, TRUE) AS is_active,
+              u.full_name AS teacher_name, u.email AS teacher_email,
+              ay.name AS academic_year,
+              st.label || '-' || d.name AS class_label,
+              sub.name AS subject_name, sub.code AS subject_code
+       FROM teacher_assignments ta
+       JOIN users u ON u.id = ta.teacher_user_id
+       JOIN academic_years ay ON ay.id = ta.academic_year_id
+       JOIN divisions d ON d.id = ta.division_id
+       JOIN standards st ON st.id = d.standard_id
+       JOIN subjects sub ON sub.id = ta.subject_id
+       WHERE ta.academic_year_id = $1 AND COALESCE(ta.is_active, TRUE) = TRUE
+       ORDER BY u.full_name, st.std_number, d.name, sub.name`,
+      [yearId]
+    ).catch(() => [])
+    const class_assignments = await pgAll(
+      `SELECT cta.id, cta.teacher_user_id, cta.academic_year_id, cta.division_id,
+              cta.is_active, cta.remarks, cta.assigned_at,
+              u.full_name AS teacher_name, u.email AS teacher_email,
+              ay.name AS academic_year,
+              st.label || '-' || d.name AS class_label
+       FROM class_teacher_assignments cta
+       JOIN users u ON u.id = cta.teacher_user_id
+       JOIN academic_years ay ON ay.id = cta.academic_year_id
+       JOIN divisions d ON d.id = cta.division_id
+       JOIN standards st ON st.id = d.standard_id
+       WHERE cta.academic_year_id = $1 AND cta.is_active = TRUE
+       ORDER BY st.std_number, d.name`,
+      [yearId]
+    ).catch(() => [])
+    return res.json({ academic_year_id: yearId, subject_assignments, class_assignments })
+  }
   const yearId = req.query.academic_year_id ? Number(req.query.academic_year_id) : getActiveYearId()
 
   const subject_assignments = db.prepare(`
