@@ -58,6 +58,29 @@ export async function pgRun(text, params = []) {
   return { rowCount: res.rowCount, rows: res.rows }
 }
 
+/**
+ * Runs a callback inside a PostgreSQL transaction (BEGIN / COMMIT / ROLLBACK).
+ */
+export async function pgTransaction(fn) {
+  if (!pgPool) throw new Error('DATABASE_URL is not configured.')
+  const client = await pgPool.connect()
+  try {
+    await client.query('BEGIN')
+    const result = await fn({
+      query: (text, params = []) => client.query(text, params),
+      get: async (text, params = []) => (await client.query(text, params)).rows[0] || null,
+      all: async (text, params = []) => (await client.query(text, params)).rows,
+    })
+    await client.query('COMMIT')
+    return result
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {})
+    throw err
+  } finally {
+    client.release()
+  }
+}
+
 function hashPgPassword(password) {
   const salt = crypto.randomBytes(16).toString('hex')
   const derived = crypto.scryptSync(password, salt, 64).toString('hex')
@@ -76,7 +99,10 @@ export async function ensurePgBootstrap() {
       ON CONFLICT (name) DO NOTHING
     `)
     const rootEmail = String(process.env.ROOT_ADMIN_EMAIL || 'root@school.local').trim().toLowerCase()
-    const existing = await pgGet('SELECT id FROM users WHERE LOWER(email) = $1', [rootEmail])
+    const existing = await pgGet(
+      "SELECT id FROM users WHERE LOWER(email) = $1 OR LOWER(COALESCE(username, '')) = 'rootadmin' OR is_root_admin = TRUE LIMIT 1",
+      [rootEmail]
+    )
     if (!existing) {
       const adminRole = await pgGet("SELECT id FROM roles WHERE name = 'Admin'")
       const rootPass = String(process.env.ROOT_ADMIN_PASSWORD || 'RootAdmin@123')
@@ -84,7 +110,7 @@ export async function ensurePgBootstrap() {
         `
           INSERT INTO users (email, username, full_name, role_id, password_hash, phone, is_root_admin, is_active, account_status)
           VALUES ($1, $2, $3, $4, $5, $6, TRUE, TRUE, 'Active')
-          ON CONFLICT (email) DO NOTHING
+          ON CONFLICT DO NOTHING
         `,
         [rootEmail, 'rootadmin', 'System Root Admin', adminRole.id, hashPgPassword(rootPass), '9820000001']
       )

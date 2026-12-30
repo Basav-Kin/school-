@@ -226,7 +226,7 @@ if (fs.existsSync(distDir)) {
   })
 }
 
-app.use((err, _req, res, _next) => {
+app.use((err, req, res, _next) => {
   if (err?.type === 'entity.too.large') {
     return res.status(413).json({ error: 'Request payload is too large.' })
   }
@@ -239,7 +239,7 @@ app.use((err, _req, res, _next) => {
   if (err?.statusCode && err.statusCode >= 400 && err.statusCode < 500) {
     return res.status(err.statusCode).json({ error: err.message || 'Bad request.' })
   }
-  console.error('[server error]', err?.message || 'Unknown error')
+  console.error('[server error]', req?.method, req?.originalUrl, err?.code || '', err?.message || 'Unknown error')
   return res.status(500).json({ error: 'Internal server error' })
 })
 
