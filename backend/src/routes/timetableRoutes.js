@@ -1,11 +1,12 @@
 import { Router } from 'express'
 import { db } from '../db.js'
-import { isPgConfigured, pgAll, pgGet } from '../pgDb.js'
+import { isPgConfigured, pgAll, pgGet, pgRun } from '../pgDb.js'
 import { logAudit, requireAuth, requireRole } from '../auth.js'
 
 const DAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday']
 
 export function initTimetableModule() {
+  if (isPgConfigured()) return
   const ttCols = db.prepare('PRAGMA table_info(timetables)').all().map((c) => c.name)
   if (ttCols.length > 0 && !ttCols.includes('academic_year_id')) {
     db.exec('ALTER TABLE timetables ADD COLUMN academic_year_id INTEGER;')
@@ -150,38 +151,84 @@ function getAllSlots(semesterId = null) {
   `).all(...params)
 }
 
+async function getAllSlotsPg(semesterId = null) {
+  const params = []
+  let where = ''
+  if (semesterId && Number.isInteger(Number(semesterId))) {
+    where = 'WHERE t.semester_id = $1'
+    params.push(Number(semesterId))
+  }
+  return pgAll(`
+    SELECT t.id, t.division_id, t.subject_id, t.teacher_user_id, t.room_id, t.semester_id,
+           COALESCE(sem.name, 'All') AS semester_name,
+           t.day_of_week, t.start_time, t.end_time,
+           st.id AS standard_id, st.std_number, st.label AS standard_label,
+           d.name AS division_name,
+           st.label || '-' || d.name AS class_label,
+           sub.name AS subject_name, sub.code AS subject_code,
+           u.full_name AS teacher_name,
+           COALESCE(r.name, '—') AS room_name
+    FROM timetables t
+    JOIN divisions d ON d.id = t.division_id
+    JOIN standards st ON st.id = d.standard_id
+    JOIN subjects sub ON sub.id = t.subject_id
+    JOIN users u ON u.id = t.teacher_user_id
+    LEFT JOIN rooms r ON r.id = t.room_id
+    LEFT JOIN semesters sem ON sem.id = t.semester_id
+    ${where}
+    ORDER BY
+      CASE t.day_of_week
+        WHEN 'Monday' THEN 1 WHEN 'Tuesday' THEN 2 WHEN 'Wednesday' THEN 3
+        WHEN 'Thursday' THEN 4 WHEN 'Friday' THEN 5 WHEN 'Saturday' THEN 6 ELSE 7
+      END,
+      t.start_time, class_label
+  `, params).catch(() => [])
+}
+
 const router = Router()
 router.use(requireAuth)
 
 // Overview KPIs + full timetable slots + live conflict & availability diagnostics
-router.get('/overview', (req, res) => {
+router.get('/overview', async (req, res) => {
   const semesterId = req.query.semester_id ? Number(req.query.semester_id) : null
-  const slots = getAllSlots(semesterId)
-  const totalTeachers = db.prepare(`
-    SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id
-    WHERE r.name = 'Teacher' AND u.is_active = 1
-  `).get().c
-  const totalDivisions = db.prepare('SELECT COUNT(*) AS c FROM divisions').get().c
-  const allDivisions = db.prepare(`
-    SELECT d.id, st.label || '-' || d.name AS class_label
-    FROM divisions d JOIN standards st ON st.id = d.standard_id
-    ORDER BY st.std_number, d.name
-  `).all()
-  const allTeachers = db.prepare(`
-    SELECT u.id, u.full_name, u.email
-    FROM users u JOIN roles r ON r.id = u.role_id
-    WHERE r.name = 'Teacher' AND u.is_active = 1
-    ORDER BY u.full_name
-  `).all()
+  let slots, totalTeachers, totalDivisions, allDivisions, allTeachers, substitutionsCount, periodsCount, notificationsSent
+  if (isPgConfigured()) {
+    slots = await getAllSlotsPg(semesterId)
+    totalTeachers = Number((await pgGet(`SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher' AND u.is_active = TRUE`).catch(() => null))?.c || 0)
+    totalDivisions = Number((await pgGet('SELECT COUNT(*) AS c FROM divisions').catch(() => null))?.c || 0)
+    allDivisions = await pgAll(`SELECT d.id, st.label || '-' || d.name AS class_label FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name`).catch(() => [])
+    allTeachers = await pgAll(`SELECT u.id, u.full_name, u.email FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher' AND u.is_active = TRUE ORDER BY u.full_name`).catch(() => [])
+    substitutionsCount = Number((await pgGet('SELECT COUNT(*) AS c FROM timetable_substitutions').catch(() => null))?.c || 0)
+    periodsCount = Number((await pgGet('SELECT COUNT(*) AS c FROM timetable_periods WHERE is_break = 0').catch(() => null))?.c || 0)
+    notificationsSent = Number((await pgGet('SELECT COUNT(*) AS c FROM teacher_notifications').catch(() => null))?.c || 0)
+  } else {
+    slots = getAllSlots(semesterId)
+    totalTeachers = db.prepare(`
+      SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE r.name = 'Teacher' AND u.is_active = 1
+    `).get().c
+    totalDivisions = db.prepare('SELECT COUNT(*) AS c FROM divisions').get().c
+    allDivisions = db.prepare(`
+      SELECT d.id, st.label || '-' || d.name AS class_label
+      FROM divisions d JOIN standards st ON st.id = d.standard_id
+      ORDER BY st.std_number, d.name
+    `).all()
+    allTeachers = db.prepare(`
+      SELECT u.id, u.full_name, u.email
+      FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE r.name = 'Teacher' AND u.is_active = 1
+      ORDER BY u.full_name
+    `).all()
+    substitutionsCount = db.prepare('SELECT COUNT(*) AS c FROM timetable_substitutions').get().c
+    periodsCount = db.prepare('SELECT COUNT(*) AS c FROM timetable_periods WHERE is_break = 0').get().c
+    notificationsSent = db.prepare('SELECT COUNT(*) AS c FROM teacher_notifications').get().c
+  }
 
   const teachersScheduled = new Set(slots.map((s) => s.teacher_user_id)).size
   const scheduledDivIds = new Set(slots.map((s) => s.division_id))
   const classesScheduled = scheduledDivIds.size
   const subjectsCovered = new Set(slots.map((s) => s.subject_id)).size
   const roomsUsed = new Set(slots.filter((s) => s.room_id).map((s) => s.room_id)).size
-  const substitutionsCount = db.prepare('SELECT COUNT(*) AS c FROM timetable_substitutions').get().c
-  const periodsCount = db.prepare('SELECT COUNT(*) AS c FROM timetable_periods WHERE is_break = 0').get().c
-  const notificationsSent = db.prepare('SELECT COUNT(*) AS c FROM teacher_notifications').get().c
 
   const completedPct = totalDivisions > 0 ? Math.round((classesScheduled / totalDivisions) * 100) : 0
 
@@ -357,11 +404,15 @@ router.delete('/divisions/:id', requireRole('Admin'), (req, res) => {
 })
 
 // Semesters management (Root Admin & Admin/Sub Admin)
-router.get('/semesters', (req, res) => {
+router.get('/semesters', async (req, res) => {
   const ayId = req.query.academic_year_id ? Number(req.query.academic_year_id) : null
-  const rows = ayId
-    ? db.prepare('SELECT s.*, ay.name AS academic_year_name FROM semesters s LEFT JOIN academic_years ay ON ay.id = s.academic_year_id WHERE s.academic_year_id = ? ORDER BY s.start_date, s.id').all(ayId)
-    : db.prepare('SELECT s.*, ay.name AS academic_year_name FROM semesters s LEFT JOIN academic_years ay ON ay.id = s.academic_year_id ORDER BY s.start_date, s.id').all()
+  const rows = isPgConfigured()
+    ? (ayId
+        ? await pgAll('SELECT s.*, ay.name AS academic_year_name FROM semesters s LEFT JOIN academic_years ay ON ay.id = s.academic_year_id WHERE s.academic_year_id = $1 ORDER BY s.start_date, s.id', [ayId]).catch(() => [])
+        : await pgAll('SELECT s.*, ay.name AS academic_year_name FROM semesters s LEFT JOIN academic_years ay ON ay.id = s.academic_year_id ORDER BY s.start_date, s.id').catch(() => []))
+    : (ayId
+        ? db.prepare('SELECT s.*, ay.name AS academic_year_name FROM semesters s LEFT JOIN academic_years ay ON ay.id = s.academic_year_id WHERE s.academic_year_id = ? ORDER BY s.start_date, s.id').all(ayId)
+        : db.prepare('SELECT s.*, ay.name AS academic_year_name FROM semesters s LEFT JOIN academic_years ay ON ay.id = s.academic_year_id ORDER BY s.start_date, s.id').all())
   return res.json({ semesters: rows })
 })
 
@@ -511,11 +562,15 @@ router.post('/semesters', requireRole('Admin'), (req, res) => {
 })
 
 // Calendar Holidays & Events (Both Root Admin AND Sub Admin/Admin can manage!)
-router.get('/calendar/events', (req, res) => {
+router.get('/calendar/events', async (req, res) => {
   const month = String(req.query.month || '').trim()
-  const rows = /^\d{4}-\d{2}$/.test(month)
-    ? db.prepare('SELECT * FROM school_events WHERE event_date LIKE ? ORDER BY event_date ASC').all(`${month}-%`)
-    : db.prepare('SELECT * FROM school_events ORDER BY event_date ASC').all()
+  const rows = isPgConfigured()
+    ? (/^\d{4}-\d{2}$/.test(month)
+        ? await pgAll('SELECT * FROM school_events WHERE event_date::text LIKE $1 ORDER BY event_date ASC', [`${month}-%`]).catch(() => [])
+        : await pgAll('SELECT * FROM school_events ORDER BY event_date ASC').catch(() => []))
+    : (/^\d{4}-\d{2}$/.test(month)
+        ? db.prepare('SELECT * FROM school_events WHERE event_date LIKE ? ORDER BY event_date ASC').all(`${month}-%`)
+        : db.prepare('SELECT * FROM school_events ORDER BY event_date ASC').all())
   return res.json({ events: rows })
 })
 
@@ -628,9 +683,13 @@ router.post('/slots', requireRole('Admin'), (req, res) => {
   return res.status(201).json({ ok: true, id: r.lastInsertRowid, checks_passed: 6 })
 })
 
-router.delete('/slots/:id', requireRole('Admin'), (req, res) => {
+router.delete('/slots/:id', requireRole('Admin'), async (req, res) => {
   const id = Number(req.params.id)
-  db.prepare('DELETE FROM timetables WHERE id = ?').run(id)
+  if (isPgConfigured()) {
+    await pgRun('DELETE FROM timetables WHERE id = $1', [id])
+  } else {
+    db.prepare('DELETE FROM timetables WHERE id = ?').run(id)
+  }
   logAudit(req.user.id, 'TIMETABLE_SLOT_DELETE', 'timetables', id, '')
   return res.json({ ok: true })
 })
@@ -1020,22 +1079,38 @@ router.get('/substitutions/absent-plan', requireRole('Admin', 'Teacher'), (req, 
   return res.json({ date, day_name: dayName, absent_teachers: absentTeachers, affected_periods: affectedPeriods })
 })
 
-router.get('/substitutions', (_req, res) => {
-  const rows = db.prepare(`
-    SELECT s.*, t.day_of_week, t.start_time, t.end_time,
-           st.label || '-' || d.name AS class_label,
-           sub.name AS subject_name,
-           orig.full_name AS original_teacher_name,
-           rep.full_name AS substitute_teacher_name
-    FROM timetable_substitutions s
-    JOIN timetables t ON t.id = s.timetable_id
-    JOIN divisions d ON d.id = t.division_id
-    JOIN standards st ON st.id = d.standard_id
-    JOIN subjects sub ON sub.id = t.subject_id
-    LEFT JOIN users orig ON orig.id = s.original_teacher_id
-    JOIN users rep ON rep.id = s.substitute_teacher_id
-    ORDER BY s.sub_date DESC, s.id DESC
-  `).all()
+router.get('/substitutions', async (_req, res) => {
+  const rows = isPgConfigured()
+    ? await pgAll(`
+        SELECT s.*, t.day_of_week, t.start_time, t.end_time,
+               st.label || '-' || d.name AS class_label,
+               sub.name AS subject_name,
+               orig.full_name AS original_teacher_name,
+               rep.full_name AS substitute_teacher_name
+        FROM timetable_substitutions s
+        JOIN timetables t ON t.id = s.timetable_id
+        JOIN divisions d ON d.id = t.division_id
+        JOIN standards st ON st.id = d.standard_id
+        JOIN subjects sub ON sub.id = t.subject_id
+        LEFT JOIN users orig ON orig.id = s.original_teacher_id
+        JOIN users rep ON rep.id = s.substitute_teacher_id
+        ORDER BY s.sub_date DESC, s.id DESC
+      `).catch(() => [])
+    : db.prepare(`
+        SELECT s.*, t.day_of_week, t.start_time, t.end_time,
+               st.label || '-' || d.name AS class_label,
+               sub.name AS subject_name,
+               orig.full_name AS original_teacher_name,
+               rep.full_name AS substitute_teacher_name
+        FROM timetable_substitutions s
+        JOIN timetables t ON t.id = s.timetable_id
+        JOIN divisions d ON d.id = t.division_id
+        JOIN standards st ON st.id = d.standard_id
+        JOIN subjects sub ON sub.id = t.subject_id
+        LEFT JOIN users orig ON orig.id = s.original_teacher_id
+        JOIN users rep ON rep.id = s.substitute_teacher_id
+        ORDER BY s.sub_date DESC, s.id DESC
+      `).all()
   return res.json({ substitutions: rows })
 })
 
@@ -1125,33 +1200,42 @@ router.post('/publish', requireRole('Admin'), (req, res) => {
 })
 
 // Timetable Notifications (direct teacher alerts + recent parent/student timetable notices + conflict alerts)
-router.get('/notifications', requireRole('Admin', 'Teacher'), (req, res) => {
-  const rows = req.user.role === 'Admin'
-    ? db.prepare(`
-        SELECT n.*, u.full_name AS teacher_name
-        FROM teacher_notifications n JOIN users u ON u.id = n.teacher_user_id
-        ORDER BY n.id DESC LIMIT 80
-      `).all()
-    : db.prepare(`
-        SELECT n.*, u.full_name AS teacher_name
-        FROM teacher_notifications n JOIN users u ON u.id = n.teacher_user_id
-        WHERE n.teacher_user_id = ?
-        ORDER BY n.id DESC LIMIT 50
-      `).all(req.user.id)
+router.get('/notifications', requireRole('Admin', 'Teacher'), async (req, res) => {
+  let rows, parentNotices, conflictAlerts
+  if (isPgConfigured()) {
+    rows = req.user.role === 'Admin'
+      ? await pgAll(`SELECT n.*, u.full_name AS teacher_name FROM teacher_notifications n JOIN users u ON u.id = n.teacher_user_id ORDER BY n.id DESC LIMIT 80`).catch(() => [])
+      : await pgAll(`SELECT n.*, u.full_name AS teacher_name FROM teacher_notifications n JOIN users u ON u.id = n.teacher_user_id WHERE n.teacher_user_id = $1 ORDER BY n.id DESC LIMIT 50`, [req.user.id]).catch(() => [])
+    parentNotices = await pgAll(`SELECT id, title, body, scope, division_id, created_at FROM notices WHERE title LIKE '%Timetable%' OR title LIKE '%Substitution%' ORDER BY id DESC LIMIT 20`).catch(() => [])
+    conflictAlerts = await pgAll(`SELECT id, action, details, created_at FROM audit_logs WHERE action = 'TIMETABLE_CONFLICT_ALERT' ORDER BY id DESC LIMIT 20`).catch(() => [])
+  } else {
+    rows = req.user.role === 'Admin'
+      ? db.prepare(`
+          SELECT n.*, u.full_name AS teacher_name
+          FROM teacher_notifications n JOIN users u ON u.id = n.teacher_user_id
+          ORDER BY n.id DESC LIMIT 80
+        `).all()
+      : db.prepare(`
+          SELECT n.*, u.full_name AS teacher_name
+          FROM teacher_notifications n JOIN users u ON u.id = n.teacher_user_id
+          WHERE n.teacher_user_id = ?
+          ORDER BY n.id DESC LIMIT 50
+        `).all(req.user.id)
 
-  const parentNotices = db.prepare(`
-    SELECT id, title, body, scope, division_id, created_at
-    FROM notices
-    WHERE title LIKE '%Timetable%' OR title LIKE '%Substitution%'
-    ORDER BY id DESC LIMIT 20
-  `).all()
+    parentNotices = db.prepare(`
+      SELECT id, title, body, scope, division_id, created_at
+      FROM notices
+      WHERE title LIKE '%Timetable%' OR title LIKE '%Substitution%'
+      ORDER BY id DESC LIMIT 20
+    `).all()
 
-  const conflictAlerts = db.prepare(`
-    SELECT id, action, details, created_at
-    FROM audit_logs
-    WHERE action = 'TIMETABLE_CONFLICT_ALERT'
-    ORDER BY id DESC LIMIT 20
-  `).all()
+    conflictAlerts = db.prepare(`
+      SELECT id, action, details, created_at
+      FROM audit_logs
+      WHERE action = 'TIMETABLE_CONFLICT_ALERT'
+      ORDER BY id DESC LIMIT 20
+    `).all()
+  }
 
   return res.json({ notifications: rows, parent_notices: parentNotices, conflict_alerts: conflictAlerts })
 })
@@ -1273,14 +1357,16 @@ router.get('/reports', requireRole('Admin', 'Teacher'), (_req, res) => {
 })
 
 // Settings
-router.get('/settings', (_req, res) => {
-  const rows = db.prepare('SELECT key, value FROM timetable_settings').all()
+router.get('/settings', async (_req, res) => {
+  const rows = isPgConfigured()
+    ? await pgAll('SELECT key, value FROM timetable_settings').catch(() => [])
+    : db.prepare('SELECT key, value FROM timetable_settings').all()
   const settings = {}
   for (const r of rows) settings[r.key] = r.value
   return res.json({ settings })
 })
 
-router.put('/settings', requireRole('Admin'), (req, res) => {
+router.put('/settings', requireRole('Admin'), async (req, res) => {
   const allowed = new Set([
     'school_start_time',
     'school_end_time',
@@ -1294,6 +1380,20 @@ router.put('/settings', requireRole('Admin'), (req, res) => {
     'saturday_end_time',
   ])
   const input = req.body?.settings || req.body || {}
+  if (isPgConfigured()) {
+    for (const [k, v] of Object.entries(input)) {
+      if (!allowed.has(k)) continue
+      await pgRun(`
+        INSERT INTO timetable_settings (key, value, updated_at) VALUES ($1, $2, NOW()::TEXT)
+        ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()::TEXT
+      `, [k, String(v).slice(0, 120)])
+    }
+    logAudit(req.user.id, 'TIMETABLE_SETTINGS_UPDATE', 'timetable_settings', null, JSON.stringify(input))
+    const rows = await pgAll('SELECT key, value FROM timetable_settings').catch(() => [])
+    const settings = {}
+    for (const r of rows) settings[r.key] = r.value
+    return res.json({ ok: true, settings })
+  }
   const upsert = db.prepare(`
     INSERT INTO timetable_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
