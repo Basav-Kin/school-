@@ -653,22 +653,57 @@ router.get('/staff', requireRole('Admin'), requireAdminModule('teachers', 'view'
   return res.json({ staff: rows })
 })
 
-router.get('/notices', (_req, res) => {
+router.get('/notices', async (_req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT n.id, n.title, n.body, n.scope, n.is_published, n.created_by, n.created_at,
+             COALESCE(u.full_name, 'School Admin') AS author_name
+      FROM notices n
+      LEFT JOIN users u ON u.id = n.created_by
+      WHERE n.is_published = TRUE
+      ORDER BY n.created_at DESC
+    `)
+    return res.json({ notices: rows })
+  }
   const rows = db.prepare('SELECT n.*, u.full_name AS author_name FROM notices n JOIN users u ON u.id = n.created_by WHERE n.is_published = 1 ORDER BY n.created_at DESC').all()
   return res.json({ notices: rows })
 })
 
-router.post('/notices', requireRole('Admin', 'Teacher'), (req, res) => {
+router.post('/notices', requireRole('Admin', 'Teacher'), async (req, res) => {
   const title = String(req.body?.title || '').trim()
   const body = String(req.body?.body || '').trim()
   if (!title || !body) return res.status(400).json({ error: 'Title and body required.' })
   const scope = req.user.role === 'Admin' ? String(req.body?.scope || 'School') : 'Class'
+  if (isPgConfigured()) {
+    const row = await pgGet(
+      'INSERT INTO notices (title, body, scope, created_by) VALUES ($1, $2, $3, $4) RETURNING id',
+      [title, body, scope, req.user.id]
+    )
+    logAudit(req.user.id, 'NOTICE_PUBLISH', 'notices', row?.id, title)
+    return res.status(201).json({ id: row?.id })
+  }
   const r = db.prepare('INSERT INTO notices (title, body, scope, created_by) VALUES (?, ?, ?, ?)').run(title, body, scope, req.user.id)
   logAudit(req.user.id, 'NOTICE_PUBLISH', 'notices', r.lastInsertRowid, title)
   return res.status(201).json({ id: r.lastInsertRowid })
 })
 
-router.get('/messages', (req, res) => {
+router.get('/messages', async (req, res) => {
+  if (isPgConfigured()) {
+    const rows = await pgAll(
+      `
+        SELECT m.id, m.sender_id, m.recipient_id, m.student_id, m.body, m.is_read, m.created_at,
+               s.full_name AS sender_name, rc.full_name AS recipient_name, st.full_name AS student_name
+        FROM messages m
+        JOIN users s ON s.id = m.sender_id
+        JOIN users rc ON rc.id = m.recipient_id
+        LEFT JOIN students st ON st.id = m.student_id
+        WHERE m.sender_id = $1 OR m.recipient_id = $1
+        ORDER BY m.created_at DESC LIMIT 50
+      `,
+      [req.user.id]
+    )
+    return res.json({ messages: rows })
+  }
   const rows = db.prepare(`
     SELECT m.*, s.full_name AS sender_name, rc.full_name AS recipient_name, st.full_name AS student_name
     FROM messages m
@@ -681,8 +716,21 @@ router.get('/messages', (req, res) => {
   return res.json({ messages: rows })
 })
 
-router.get('/messages/contacts', (req, res) => {
+router.get('/messages/contacts', async (req, res) => {
   const isParent = req.user.role === 'Parent'
+  if (isPgConfigured()) {
+    const rows = await pgAll(
+      `
+        SELECT u.id, u.full_name, r.name AS role_name
+        FROM users u JOIN roles r ON r.id = u.role_id
+        WHERE u.id != $1 AND u.is_active = TRUE
+          ${isParent ? "AND r.name IN ('Admin', 'Teacher')" : ''}
+        ORDER BY r.name, u.full_name
+      `,
+      [req.user.id]
+    )
+    return res.json({ contacts: rows })
+  }
   const rows = db.prepare(`
     SELECT u.id, u.full_name, r.name AS role_name
     FROM users u JOIN roles r ON r.id = u.role_id
@@ -693,11 +741,33 @@ router.get('/messages/contacts', (req, res) => {
   return res.json({ contacts: rows })
 })
 
-router.post('/messages', (req, res) => {
+router.post('/messages', async (req, res) => {
   const recipientId = Number(req.body?.recipient_id)
   const studentId = req.body?.student_id ? Number(req.body.student_id) : null
   const body = String(req.body?.body || '').trim().slice(0, 1000)
   if (!Number.isInteger(recipientId) || !body) return res.status(400).json({ error: 'Recipient and message required.' })
+  if (isPgConfigured()) {
+    const recipient = await pgGet(
+      'SELECT u.id, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1 AND u.is_active = TRUE',
+      [recipientId]
+    )
+    if (!recipient) return res.status(404).json({ error: 'Recipient not found.' })
+    if (req.user.role === 'Parent' && recipient.role_name === 'Parent') {
+      return res.status(403).json({ error: 'Parents cannot message other parents directly.' })
+    }
+    if (studentId) {
+      const owns = req.user.role !== 'Parent' || await pgGet(
+        'SELECT 1 FROM parent_students WHERE parent_user_id = $1 AND student_id = $2',
+        [req.user.id, studentId]
+      )
+      if (!owns) return res.status(403).json({ error: 'Access denied for this student.' })
+    }
+    const row = await pgGet(
+      'INSERT INTO messages (sender_id, recipient_id, student_id, body) VALUES ($1, $2, $3, $4) RETURNING id',
+      [req.user.id, recipientId, studentId, body]
+    )
+    return res.status(201).json({ id: row?.id })
+  }
   const recipient = db.prepare('SELECT u.id, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ? AND u.is_active = 1').get(recipientId)
   if (!recipient) return res.status(404).json({ error: 'Recipient not found.' })
   if (req.user.role === 'Parent' && recipient.role_name === 'Parent') {

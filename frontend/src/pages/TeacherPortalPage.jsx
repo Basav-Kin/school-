@@ -40,6 +40,33 @@ export default function TeacherPortalPage({ view, user, onNavigate, onLogout, na
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
 
+  const isDelegatedView =
+    view === 'tp-dashboard' ||
+    view === 'tp-today' ||
+    ['tp-att-mark', 'tp-att-today', 'tp-att-class', 'tp-att-student', 'tp-att-hist', 'tp-att-absent', 'tp-att-late', 'tp-att-rep', 'tp-att-corr'].includes(view) ||
+    ['tp-cls-list', 'tp-cls-profiles', 'tp-sub-students'].includes(view) ||
+    ['tp-cls-perf', 'tp-lrn-ai', 'tp-lrn-abacus', 'tp-lrn-vedic', 'tp-lrn-brain', 'tp-lrn-gk', 'tp-lrn-news', 'tp-lrn-writing', 'tp-lrn-reports'].includes(view) ||
+    ['tp-tt-my', 'tp-tt-class', 'tp-tt-subject', 'tp-tt-free', 'tp-tt-sub'].includes(view) ||
+    view.startsWith('qz-') ||
+    ['tp-hw-create', 'tp-hw-assign', 'tp-hw-mine', 'tp-hw-pending', 'tp-hw-subs', 'tp-hw-eval', 'tp-hw-feedback', 'tp-hw-reports'].includes(view) ||
+    view.startsWith('tp-ex-') ||
+    view.startsWith('tp-com-') ||
+    view === 'tp-cls-ann'
+
+  function loadAll() {
+    api('/api/teacher-portal/overview').then(setOverview).catch(() => {})
+    api('/api/teacher-assignments/my-dashboard').then(setResp).catch(() => {})
+    api('/api/teacher-portal/syllabus').then((d) => setSyllabus(d.chapters || [])).catch(() => {})
+    api('/api/teacher-portal/my-attendance').then(setMyAtt).catch(() => {})
+    api('/api/teacher-portal/my-leaves').then((d) => setMyLeaves(d.leaves || [])).catch(() => {})
+    api('/api/teacher-portal/materials').then((d) => setMaterials(d.materials || [])).catch(() => {})
+    api('/api/teacher-portal/my-profile').then(setProfileData).catch(() => {})
+  }
+
+  useEffect(() => {
+    if (!isDelegatedView) loadAll()
+  }, [view, isDelegatedView])
+
   // Direct delegation to existing verified modules!
   if (view === 'tp-dashboard') {
     return <TeacherDashboardHome user={user} onNavigate={onNavigate} />
@@ -104,18 +131,6 @@ export default function TeacherPortalPage({ view, user, onNavigate, onLogout, na
   if (view.startsWith('tp-com-') || view === 'tp-cls-ann') {
     return <CommunicationPage user={user} />
   }
-
-  function loadAll() {
-    api('/api/teacher-portal/overview').then(setOverview).catch(() => {})
-    api('/api/teacher-assignments/my-dashboard').then(setResp).catch(() => {})
-    api('/api/teacher-portal/syllabus').then((d) => setSyllabus(d.chapters || [])).catch(() => {})
-    api('/api/teacher-portal/my-attendance').then(setMyAtt).catch(() => {})
-    api('/api/teacher-portal/my-leaves').then((d) => setMyLeaves(d.leaves || [])).catch(() => {})
-    api('/api/teacher-portal/materials').then((d) => setMaterials(d.materials || [])).catch(() => {})
-    api('/api/teacher-portal/my-profile').then(setProfileData).catch(() => {})
-  }
-
-  useEffect(loadAll, [view])
 
   async function doCheckin(action) {
     setMsg(''); setErr('')

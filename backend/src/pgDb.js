@@ -98,6 +98,31 @@ export async function ensurePgBootstrap() {
       INSERT INTO roles (name) VALUES ('Admin'), ('Teacher'), ('Parent')
       ON CONFLICT (name) DO NOTHING
     `)
+    // Ensure Communication tables exist in PostgreSQL (zero manual SQL needed)
+    await pgQuery(`
+      CREATE TABLE IF NOT EXISTS notices (
+        id BIGSERIAL PRIMARY KEY,
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        scope TEXT NOT NULL DEFAULT 'School',
+        is_published BOOLEAN NOT NULL DEFAULT TRUE,
+        created_by BIGINT REFERENCES users(id) ON DELETE SET NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await pgQuery(`
+      CREATE TABLE IF NOT EXISTS messages (
+        id BIGSERIAL PRIMARY KEY,
+        sender_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        recipient_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        student_id BIGINT REFERENCES students(id) ON DELETE SET NULL,
+        body TEXT NOT NULL,
+        is_read BOOLEAN NOT NULL DEFAULT FALSE,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      )
+    `)
+    await pgQuery('CREATE INDEX IF NOT EXISTS idx_pg_messages_sender ON messages(sender_id, created_at DESC)')
+    await pgQuery('CREATE INDEX IF NOT EXISTS idx_pg_messages_recipient ON messages(recipient_id, created_at DESC)')
     const rootEmail = String(process.env.ROOT_ADMIN_EMAIL || 'root@school.local').trim().toLowerCase()
     const existing = await pgGet(
       "SELECT id FROM users WHERE LOWER(email) = $1 OR LOWER(COALESCE(username, '')) = 'rootadmin' OR is_root_admin = TRUE LIMIT 1",
