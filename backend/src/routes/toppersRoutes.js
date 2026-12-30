@@ -209,57 +209,98 @@ router.get('/internal', async (req, res) => {
 // ========== ROOT ADMIN / ADMIN MANAGEMENT ENDPOINTS ==========
 router.use(requireRole('Admin'))
 
-router.get('/admin/all', (req, res) => {
+router.get('/admin/all', async (req, res) => {
   const category = String(req.query.category || '').trim()
   const reviewStatus = String(req.query.review_status || '').trim()
-  const conds = []
-  const params = []
-  if (category) { conds.push('t.category = ?'); params.push(category) }
-  if (reviewStatus) { conds.push('t.review_status = ?'); params.push(reviewStatus) }
+  let rows, settings
+  if (isPgConfigured()) {
+    const conds = []
+    const params = []
+    if (category) { params.push(category); conds.push(`t.category = $${params.length}`) }
+    if (reviewStatus) { params.push(reviewStatus); conds.push(`t.review_status = $${params.length}`) }
+    rows = await pgAll(`
+      SELECT t.*, s.full_name AS student_name, s.reg_no, st.label || '-' || d.name AS class_label,
+             ay.name AS academic_year, e.name AS exam_name, sub.name AS subject_name
+      FROM topper_records t
+      JOIN students s ON s.id = t.student_id
+      LEFT JOIN divisions d ON d.id = t.division_id LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN academic_years ay ON ay.id = t.academic_year_id LEFT JOIN exams e ON e.id = t.exam_id
+      LEFT JOIN subjects sub ON sub.id = t.subject_id
+      ${conds.length ? `WHERE ${conds.join(' AND ')}` : ''}
+      ORDER BY t.rank_no ASC, t.percentage DESC, t.id DESC
+    `, params).catch(() => [])
+    settings = await getSettingsPg()
+  } else {
+    const conds = []
+    const params = []
+    if (category) { conds.push('t.category = ?'); params.push(category) }
+    if (reviewStatus) { conds.push('t.review_status = ?'); params.push(reviewStatus) }
+    rows = db.prepare(`
+      SELECT t.*, s.full_name AS student_name, s.reg_no,
+             st.label || '-' || d.name AS class_label, ay.name AS academic_year,
+             e.name AS exam_name, sub.name AS subject_name
+      FROM topper_records t
+      JOIN students s ON s.id = t.student_id
+      LEFT JOIN divisions d ON d.id = t.division_id LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN academic_years ay ON ay.id = t.academic_year_id LEFT JOIN exams e ON e.id = t.exam_id
+      LEFT JOIN subjects sub ON sub.id = t.subject_id
+      ${conds.length ? `WHERE ${conds.join(' AND ')}` : ''}
+      ORDER BY t.rank_no ASC, t.percentage DESC, t.id DESC
+    `).all(...params)
+    settings = getSettings()
+  }
 
-  const rows = db.prepare(`
-    SELECT t.*, s.full_name AS student_name, s.reg_no,
-           st.label || '-' || d.name AS class_label,
-           ay.name AS academic_year,
-           e.name AS exam_name,
-           sub.name AS subject_name
-    FROM topper_records t
-    JOIN students s ON s.id = t.student_id
-    LEFT JOIN divisions d ON d.id = t.division_id
-    LEFT JOIN standards st ON st.id = d.standard_id
-    LEFT JOIN academic_years ay ON ay.id = t.academic_year_id
-    LEFT JOIN exams e ON e.id = t.exam_id
-    LEFT JOIN subjects sub ON sub.id = t.subject_id
-    ${conds.length ? `WHERE ${conds.join(' AND ')}` : ''}
-    ORDER BY t.rank_no ASC, t.percentage DESC, t.id DESC
-  `).all(...params)
-
-  const settings = getSettings()
   const publicEnabled = settings.public_toppers_enabled === 'true'
   const bannerEnabled = settings.public_banner_toppers_enabled !== 'false'
   const approvedRows = rows.filter((r) => r.review_status === 'Approved')
+  const isTrue = (v) => v === true || Number(v) === 1
   const liveBannerCount = (publicEnabled && bannerEnabled)
-    ? approvedRows.filter((r) => r.parent_consent === 1 && r.is_published_public === 1 && Number(r.show_in_public_banner ?? 1) === 1).length
+    ? approvedRows.filter((r) => isTrue(r.parent_consent) && isTrue(r.is_published_public) && Number(r.show_in_public_banner ?? 1) === 1).length
     : 0
-  const missingConsentCount = approvedRows.filter((r) => r.parent_consent !== 1).length
-  const missingPublishCount = approvedRows.filter((r) => r.parent_consent === 1 && r.is_published_public !== 1).length
+  const missingConsentCount = approvedRows.filter((r) => !isTrue(r.parent_consent)).length
+  const missingPublishCount = approvedRows.filter((r) => isTrue(r.parent_consent) && !isTrue(r.is_published_public)).length
 
   return res.json({
     toppers: rows,
     settings,
     hero_readiness: {
-      public_enabled: publicEnabled,
-      banner_enabled: bannerEnabled,
-      approved_count: approvedRows.length,
-      live_banner_count: liveBannerCount,
-      missing_consent_count: missingConsentCount,
-      missing_publish_count: missingPublishCount,
+      public_enabled: publicEnabled, banner_enabled: bannerEnabled, approved_count: approvedRows.length,
+      live_banner_count: liveBannerCount, missing_consent_count: missingConsentCount, missing_publish_count: missingPublishCount,
     },
   })
 })
 
 // Automatic Topper Calculation from verified exam_marks (supports shared ranks for ties!)
-router.post('/admin/calculate', (req, res) => {
+router.post('/admin/calculate', async (req, res) => {
+  if (isPgConfigured()) {
+    const settings = await getSettingsPg()
+    const minPct = Number(settings.min_percentage || 60)
+    const activeYearId = (await pgGet('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').catch(() => null))?.id || 1
+    const totals = await pgAll(`
+      SELECT em.student_id, MAX(se.division_id) AS division_id,
+             SUM(em.marks_obtained) AS total_marks, SUM(em.max_marks) AS max_marks,
+             ROUND((SUM(em.marks_obtained::numeric) / NULLIF(SUM(em.max_marks::numeric), 0) * 100), 2) AS percentage
+      FROM exam_marks em
+      LEFT JOIN student_enrollments se ON se.student_id = em.student_id AND se.status = 'Active'
+      GROUP BY em.student_id
+      HAVING ROUND((SUM(em.marks_obtained::numeric) / NULLIF(SUM(em.max_marks::numeric), 0) * 100), 2) >= $1
+      ORDER BY percentage DESC
+    `, [minPct]).catch(() => [])
+    let created = 0, currentRank = 0, prevPct = null
+    for (let i = 0; i < totals.length; i += 1) {
+      const row = totals[i]
+      if (prevPct === null || Number(row.percentage) < prevPct) { currentRank = i + 1; prevPct = Number(row.percentage) }
+      const dup = await pgGet("SELECT id FROM topper_records WHERE student_id = $1 AND academic_year_id = $2 AND category = 'Overall' AND review_status != 'Archived' LIMIT 1", [row.student_id, activeYearId])
+      if (dup) continue
+      await pgQuery(`
+        INSERT INTO topper_records (student_id, academic_year_id, division_id, category, rank_no, percentage, description, review_status, is_published_public)
+        VALUES ($1, $2, $3, 'Overall', $4, $5, $6, 'Pending', FALSE)
+      `, [row.student_id, activeYearId, row.division_id || null, currentRank, Number(row.percentage), `Auto-calculated Overall Rank #${currentRank}`])
+      created += 1
+    }
+    logAudit(req.user.id, 'TOPPERS_CALCULATE', 'topper_records', null, `created=${created} min_pct=${minPct}`)
+    return res.json({ ok: true, created, evaluated: totals.length })
+  }
   const settings = getSettings()
   const minPct = Number(settings.min_percentage || 60)
   const activeYearId = db.prepare('SELECT id FROM academic_years WHERE is_active = 1 ORDER BY id DESC LIMIT 1').get()?.id || 1
@@ -304,19 +345,26 @@ router.post('/admin/calculate', (req, res) => {
 })
 
 // Manual Achievement / Topper creation
-router.post('/admin/add', (req, res) => {
+router.post('/admin/add', async (req, res) => {
   const b = req.body || {}
   const sid = Number(b.student_id)
   if (!Number.isInteger(sid)) return res.status(400).json({ error: 'Valid student required.' })
-  const enrollment = db.prepare("SELECT division_id, academic_year_id FROM student_enrollments WHERE student_id = ? AND status = 'Active' LIMIT 1").get(sid)
   const allowedCats = ['Overall', 'Standard', 'Division', 'Subject', 'Examination', 'Improvement', 'Perfect Attendance', 'Achievement']
   const cat = allowedCats.includes(b.category) ? b.category : 'Achievement'
-
   const safePhotoUrl = sanitizeSafeUrl(b.photo_url, { allowEmpty: true, maxLength: 400 })
   if (safePhotoUrl === null) {
     return res.status(400).json({ error: 'Invalid photo URL. Use https://, http://, or a relative / path.' })
   }
-
+  if (isPgConfigured()) {
+    const enrollment = await pgGet("SELECT division_id, academic_year_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [sid]).catch(() => null)
+    const r = await pgGet(`
+      INSERT INTO topper_records (student_id, academic_year_id, division_id, category, rank_no, percentage, description, photo_url, parent_consent, review_status, is_published_public)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, 'Pending', FALSE) RETURNING id
+    `, [sid, enrollment?.academic_year_id || 1, enrollment?.division_id || null, cat, Number(b.rank_no || 1), Number(b.percentage || 0), String(b.description || '').slice(0, 300), safePhotoUrl, Boolean(b.parent_consent)])
+    logAudit(req.user.id, 'TOPPER_ADD', 'topper_records', r?.id, `student=${sid} cat=${cat}`)
+    return res.status(201).json({ ok: true, id: Number(r?.id) })
+  }
+  const enrollment = db.prepare("SELECT division_id, academic_year_id FROM student_enrollments WHERE student_id = ? AND status = 'Active' LIMIT 1").get(sid)
   const r = db.prepare(`
     INSERT INTO topper_records (
       student_id, academic_year_id, division_id, category, rank_no, percentage,
@@ -338,9 +386,40 @@ router.post('/admin/add', (req, res) => {
 })
 
 // Approve / Archive / Toggle Parent Consent / Publish Publicly (STRICT Root Admin check for public publishing!)
-router.patch('/admin/:id', (req, res) => {
+router.patch('/admin/:id', async (req, res) => {
   const id = Number(req.params.id)
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid topper record id.' })
+  if (isPgConfigured()) {
+    const row = await pgGet('SELECT * FROM topper_records WHERE id = $1', [id])
+    if (!row) return res.status(404).json({ error: 'Topper record not found.' })
+    const reviewStatus = ['Pending', 'Approved', 'Archived'].includes(req.body?.review_status) ? req.body.review_status : row.review_status
+    const parentConsent = req.body?.parent_consent !== undefined ? Boolean(req.body.parent_consent) : Boolean(row.parent_consent)
+    let isPub = req.body?.is_published_public !== undefined ? Boolean(req.body.is_published_public) : Boolean(row.is_published_public)
+    if ((isPub || req.body?.show_in_public_banner !== undefined) && !req.user.is_root_admin) {
+      return res.status(403).json({ error: 'Only Root Admin can change public website topper settings.' })
+    }
+    if (req.body?.is_published_public === true && !parentConsent) {
+      return res.status(400).json({ error: 'Parent/guardian consent must be confirmed before publishing a minor publicly.' })
+    }
+    if (reviewStatus !== 'Approved' || !parentConsent) isPub = false
+    const allowedCats = ['Overall', 'Standard', 'Division', 'Subject', 'Examination', 'Improvement', 'Perfect Attendance', 'Achievement']
+    const nextCategory = req.body?.category !== undefined && allowedCats.includes(req.body.category) ? req.body.category : row.category
+    const nextRank = req.body?.rank_no !== undefined && Number.isFinite(Number(req.body.rank_no)) && Number(req.body.rank_no) >= 1 ? Math.floor(Number(req.body.rank_no)) : Number(row.rank_no)
+    const nextPct = req.body?.percentage !== undefined && Number.isFinite(Number(req.body.percentage)) ? Math.min(100, Math.max(0, Number(req.body.percentage))) : Number(row.percentage)
+    const nextDesc = req.body?.description !== undefined ? String(req.body.description).slice(0, 300) : row.description
+    let nextPhoto = row.photo_url
+    if (req.body?.photo_url !== undefined) {
+      const safe = sanitizeSafeUrl(req.body.photo_url, { allowEmpty: true, maxLength: 400 })
+      if (safe === null) return res.status(400).json({ error: 'Invalid photo URL.' })
+      nextPhoto = safe
+    }
+    await pgQuery(
+      `UPDATE topper_records SET review_status = $1, parent_consent = $2, is_published_public = $3, category = $4, rank_no = $5, percentage = $6, description = $7, photo_url = $8 WHERE id = $9`,
+      [reviewStatus, parentConsent, isPub, nextCategory, nextRank, nextPct, nextDesc, nextPhoto, id]
+    )
+    logAudit(req.user.id, 'TOPPER_UPDATE', 'topper_records', id, `status=${reviewStatus} consent=${parentConsent} public=${isPub}`)
+    return res.json({ ok: true, id, review_status: reviewStatus, parent_consent: parentConsent ? 1 : 0, is_published_public: isPub ? 1 : 0, category: nextCategory, rank_no: nextRank, percentage: nextPct })
+  }
   const row = db.prepare('SELECT * FROM topper_records WHERE id = ?').get(id)
   if (!row) return res.status(404).json({ error: 'Topper record not found.' })
 

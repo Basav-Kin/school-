@@ -188,7 +188,16 @@ const apiLimiter = buildLimiter({
   message: 'Too many requests. Please slow down.',
 })
 
-app.get('/api/health', healthLimiter, (_req, res) => res.json({ status: 'ok', app: 'School ERP' }))
+app.get('/api/health', healthLimiter, async (_req, res) => {
+  if (isPgConfigured()) {
+    const status = await checkPgHealth()
+    if (!status.connected) {
+      return res.status(503).json({ status: 'error', app: 'School ERP', db: 'postgres', error: status.error || 'Database unreachable' })
+    }
+    return res.json({ status: 'ok', app: 'School ERP', db: 'postgres', latency_ms: status.latency_ms })
+  }
+  return res.json({ status: 'ok', app: 'School ERP', db: 'sqlite' })
+})
 app.get('/api/health/db', healthLimiter, requireAuth, requireRole('Admin'), async (_req, res) => {
   const status = await checkPgHealth()
   return res.status(status.connected ? 200 : 503).json(status)

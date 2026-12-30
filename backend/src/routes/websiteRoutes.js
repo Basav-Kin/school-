@@ -229,14 +229,14 @@ const router = Router()
 
 // ========== PUBLIC ENDPOINTS (NO LOGIN — ZERO PRIVATE DATA EXPOSED!) ==========
 
-// Stream safe public website photos & videos stored as validated BLOBs in SQLite
-router.get('/media/:id', (req, res) => {
+// Stream safe public website photos & videos stored as validated BLOBs
+router.get('/media/:id', async (req, res) => {
   const id = Number(req.params.id)
   if (!Number.isInteger(id) || id <= 0) return res.status(400).json({ error: 'Invalid media id.' })
 
-  const row = db
-    .prepare('SELECT id, sha256, mime_type, size_bytes, content_blob FROM website_media WHERE id = ? LIMIT 1')
-    .get(id)
+  const row = isPgConfigured()
+    ? await pgGet('SELECT id, sha256, mime_type, size_bytes, content_blob FROM website_media WHERE id = $1 LIMIT 1', [id]).catch(() => null)
+    : db.prepare('SELECT id, sha256, mime_type, size_bytes, content_blob FROM website_media WHERE id = ? LIMIT 1').get(id)
   if (!row || !row.content_blob) return res.status(404).json({ error: 'Media not found.' })
 
   const mimeMeta = MEDIA_MIME_MAP.get(row.mime_type)
@@ -417,8 +417,8 @@ router.post('/enquiry', publicWriteLimiter, async (req, res) => {
 // ========== ADMIN / ROOT ADMIN CMS ENDPOINTS ==========
 router.use(requireAuth, requireRole('Admin'))
 
-// Upload verified photo/video BLOB directly into SQLite (Root Admin only)
-router.post('/media/upload', requireRootAdmin, uploadLimiter, (req, res) => {
+// Upload verified photo/video BLOB directly into database (Root Admin only)
+router.post('/media/upload', requireRootAdmin, uploadLimiter, async (req, res) => {
   const rawBuf = req.body
   if (!Buffer.isBuffer(rawBuf) || rawBuf.length === 0) {
     return res.status(400).json({ error: 'Unsupported or empty media file. Allowed: JPG, PNG, WebP, GIF (max 5 MB) or MP4, WebM (max 15 MB).' })
@@ -449,10 +449,10 @@ router.post('/media/upload', requireRootAdmin, uploadLimiter, (req, res) => {
 
   const sha256 = crypto.createHash('sha256').update(rawBuf).digest('hex')
 
-  // Deduplicate identical uploads safely to keep SQLite database compact
-  const existing = db
-    .prepare('SELECT id, original_name, media_type, mime_type, size_bytes, created_at FROM website_media WHERE sha256 = ? AND mime_type = ? LIMIT 1')
-    .get(sha256, detectedMime)
+  // Deduplicate identical uploads safely
+  const existing = isPgConfigured()
+    ? await pgGet('SELECT id, original_name, media_type, mime_type, size_bytes, created_at FROM website_media WHERE sha256 = $1 AND mime_type = $2 LIMIT 1', [sha256, detectedMime]).catch(() => null)
+    : db.prepare('SELECT id, original_name, media_type, mime_type, size_bytes, created_at FROM website_media WHERE sha256 = ? AND mime_type = ? LIMIT 1').get(sha256, detectedMime)
   if (existing) {
     return res.status(200).json({
       ok: true,
@@ -464,14 +464,23 @@ router.post('/media/upload', requireRootAdmin, uploadLimiter, (req, res) => {
     })
   }
 
-  const r = db
-    .prepare(`
-      INSERT INTO website_media (sha256, original_name, media_type, mime_type, size_bytes, content_blob, uploaded_by)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `)
-    .run(sha256, originalName, meta.mediaType, detectedMime, rawBuf.length, rawBuf, req.user.id)
-
-  const id = Number(r.lastInsertRowid)
+  let id
+  if (isPgConfigured()) {
+    const r = await pgGet(
+      `INSERT INTO website_media (sha256, original_name, media_type, mime_type, size_bytes, content_blob, uploaded_by)
+       VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id`,
+      [sha256, originalName, meta.mediaType, detectedMime, rawBuf.length, rawBuf, req.user.id]
+    )
+    id = Number(r?.id)
+  } else {
+    const r = db
+      .prepare(`
+        INSERT INTO website_media (sha256, original_name, media_type, mime_type, size_bytes, content_blob, uploaded_by)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(sha256, originalName, meta.mediaType, detectedMime, rawBuf.length, rawBuf, req.user.id)
+    id = Number(r.lastInsertRowid)
+  }
   logAudit(req.user.id, 'WEBSITE_MEDIA_UPLOAD', 'website_media', id, `${meta.mediaType} ${detectedMime} ${rawBuf.length}B`)
   return res.status(201).json({
     ok: true,

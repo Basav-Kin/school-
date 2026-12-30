@@ -7,11 +7,11 @@ Stack: **Supabase (Normalized PostgreSQL)** + **Render (Backend API)** + **Netli
 ## Step 1 — Create Database on Supabase
 1. Create a new project at [supabase.com](https://supabase.com) (Region: **Mumbai `ap-south-1`** recommended for Pune).
 2. Open **SQL Editor → New Query**.
-3. Copy and paste the entire contents of [`supabase/schema.sql`](supabase/schema.sql) and click **Run**.
+3. Copy and paste the entire contents of [`backend/schema.full.postgres.sql`](backend/schema.full.postgres.sql) (all **145 tables** used by the application) and click **Run**.
 4. Go to **Project Settings → Database → Connection string → URI (Session Pooler)** and copy `DATABASE_URL`.
 5. Go to **Project Settings → API** and copy `Project URL` (`SUPABASE_URL`) and `service_role` key (`SUPABASE_SERVICE_ROLE_KEY`).
 
-> **Note:** Your local backend currently uses SQLite (`node:sqlite`) for instant offline development. The normalized PostgreSQL DDL in `supabase/schema.sql` is ready to run immediately on Supabase. Before switching the live Render server to read/write Supabase instead of SQLite, add the `pg` driver adapter inside `backend/src/db.js`.
+> **Note:** Always use `backend/schema.full.postgres.sql` for Neon/Supabase PostgreSQL — the older `supabase/schema.sql` contains only 52 tables and is missing 93 application tables. Restrict public/Data API access (enable RLS if exposing Supabase Data API) before storing real student records.
 
 ---
 
