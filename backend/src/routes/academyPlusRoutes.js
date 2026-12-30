@@ -1,6 +1,16 @@
 import { Router } from 'express'
 import { db } from '../db.js'
-import { canAccessStudent, getParentStudentIds, logAudit, requireAuth, requireParentMode, requireRole } from '../auth.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
+import {
+  canAccessStudent,
+  canAccessStudentPg,
+  getParentStudentIds,
+  getParentStudentIdsPg,
+  logAudit,
+  requireAuth,
+  requireParentMode,
+  requireRole,
+} from '../auth.js'
 
 const router = Router()
 router.use(requireAuth)
@@ -13,19 +23,46 @@ function resolveSid(user, reqId) {
   return user.role === 'Parent' ? getParentStudentIds(user.id)[0] || null : null
 }
 
+async function resolveSidPg(user, reqId) {
+  if (reqId) {
+    const sid = Number(reqId)
+    return Number.isInteger(sid) && (await canAccessStudentPg(user, sid)) ? sid : null
+  }
+  return user.role === 'Parent' ? (await getParentStudentIdsPg(user.id))[0] || null : null
+}
+
 // 4.2 Vedic Maths progress
-router.get('/vedic/progress', (req, res) => {
+router.get('/vedic/progress', async (req, res) => {
+  if (isPgConfigured()) {
+    const sid = await resolveSidPg(req.user, req.query.student_id)
+    if (!sid) return res.json({ progress: [] })
+    return res.json({ progress: await pgAll('SELECT method_key, attempted, correct, updated_at FROM vedic_progress WHERE student_id = $1', [sid]) })
+  }
   const sid = resolveSid(req.user, req.query.student_id)
   if (!sid) return res.json({ progress: [] })
   return res.json({ progress: db.prepare('SELECT method_key, attempted, correct, updated_at FROM vedic_progress WHERE student_id = ?').all(sid) })
 })
 
-router.post('/vedic/progress', (req, res) => {
-  const sid = resolveSid(req.user, req.body?.student_id)
-  if (!sid) return res.status(403).json({ error: 'Valid linked student required.' })
+router.post('/vedic/progress', async (req, res) => {
   const methodKey = String(req.body?.method_key || '').trim().slice(0, 60)
   const correct = req.body?.correct ? 1 : 0
   if (!methodKey) return res.status(400).json({ error: 'method_key required.' })
+  if (isPgConfigured()) {
+    const sid = await resolveSidPg(req.user, req.body?.student_id)
+    if (!sid) return res.status(403).json({ error: 'Valid linked student required.' })
+    await pgQuery(
+      `INSERT INTO vedic_progress (student_id, method_key, attempted, correct, updated_at)
+       VALUES ($1, $2, 1, $3, NOW()::TEXT)
+       ON CONFLICT (student_id, method_key) DO UPDATE SET
+         attempted = vedic_progress.attempted + 1,
+         correct = vedic_progress.correct + EXCLUDED.correct,
+         updated_at = NOW()::TEXT`,
+      [sid, methodKey, correct]
+    )
+    return res.json({ ok: true })
+  }
+  const sid = resolveSid(req.user, req.body?.student_id)
+  if (!sid) return res.status(403).json({ error: 'Valid linked student required.' })
   db.prepare(`
     INSERT INTO vedic_progress (student_id, method_key, attempted, correct)
     VALUES (?, ?, 1, ?)
@@ -38,35 +75,70 @@ router.post('/vedic/progress', (req, res) => {
 })
 
 // 4.3 Brain Gym scores
-router.get('/brain-gym/scores', (req, res) => {
+router.get('/brain-gym/scores', async (req, res) => {
+  if (isPgConfigured()) {
+    const sid = await resolveSidPg(req.user, req.query.student_id)
+    if (!sid) return res.json({ scores: [] })
+    return res.json({ scores: await pgAll('SELECT * FROM brain_gym_scores WHERE student_id = $1 ORDER BY created_at DESC LIMIT 20', [sid]) })
+  }
   const sid = resolveSid(req.user, req.query.student_id)
   if (!sid) return res.json({ scores: [] })
   return res.json({ scores: db.prepare('SELECT * FROM brain_gym_scores WHERE student_id = ? ORDER BY created_at DESC LIMIT 20').all(sid) })
 })
 
-router.post('/brain-gym/scores', (req, res) => {
-  const sid = resolveSid(req.user, req.body?.student_id)
-  if (!sid) return res.status(403).json({ error: 'Valid linked student required.' })
+router.post('/brain-gym/scores', async (req, res) => {
   const activity = String(req.body?.activity_key || '').slice(0, 50)
   const stage = String(req.body?.stage_group || '1-5').slice(0, 20)
   const score = Math.max(0, Math.min(1000, Number(req.body?.score || 0)))
+  if (isPgConfigured()) {
+    const sid = await resolveSidPg(req.user, req.body?.student_id)
+    if (!sid) return res.status(403).json({ error: 'Valid linked student required.' })
+    await pgQuery('INSERT INTO brain_gym_scores (student_id, activity_key, stage_group, score) VALUES ($1, $2, $3, $4)', [sid, activity, stage, score])
+    return res.status(201).json({ ok: true })
+  }
+  const sid = resolveSid(req.user, req.body?.student_id)
+  if (!sid) return res.status(403).json({ error: 'Valid linked student required.' })
   db.prepare('INSERT INTO brain_gym_scores (student_id, activity_key, stage_group, score) VALUES (?, ?, ?, ?)').run(sid, activity, stage, score)
   return res.status(201).json({ ok: true })
 })
 
 // 4.4 GK categories
-router.get('/gk/categories', (_req, res) => {
-  return res.json({ categories: db.prepare('SELECT * FROM gk_categories ORDER BY name').all() })
+router.get('/gk/categories', async (_req, res) => {
+  const categories = isPgConfigured()
+    ? await pgAll('SELECT * FROM gk_categories ORDER BY name')
+    : db.prepare('SELECT * FROM gk_categories ORDER BY name').all()
+  return res.json({ categories })
 })
 
 // 4.5 2-Minute Daily News (Approved-only for Parents; Admin has final approval decision!)
-router.get('/news/categories', (_req, res) => {
-  return res.json({ categories: db.prepare('SELECT * FROM daily_news_categories ORDER BY name').all() })
+router.get('/news/categories', async (_req, res) => {
+  const categories = isPgConfigured()
+    ? await pgAll('SELECT * FROM daily_news_categories ORDER BY name')
+    : db.prepare('SELECT * FROM daily_news_categories ORDER BY name').all()
+  return res.json({ categories })
 })
 
-router.get('/news', (req, res) => {
+router.get('/news', async (req, res) => {
   const isStaff = req.user.role === 'Admin' || req.user.role === 'Teacher'
   const statusFilter = isStaff && req.query.all === '1' ? '' : "WHERE n.status = 'Approved'"
+  if (isPgConfigured()) {
+    const rows = await pgAll(`
+      SELECT n.*, c.name AS category_name, l.name AS language_name, u.full_name AS author_name
+      FROM daily_news n
+      JOIN daily_news_categories c ON c.id = n.category_id
+      JOIN languages l ON l.id = n.language_id
+      JOIN users u ON u.id = n.created_by
+      ${statusFilter}
+      ORDER BY n.pub_date DESC, n.id DESC
+      LIMIT 30
+    `)
+    const out = []
+    for (const r of rows) {
+      const options = await pgAll('SELECT id, option_text FROM daily_news_options WHERE news_id = $1 ORDER BY id', [Number(r.id)])
+      out.push({ ...r, options })
+    }
+    return res.json({ news: out })
+  }
   const rows = db.prepare(`
     SELECT n.*, c.name AS category_name, l.name AS language_name, u.full_name AS author_name
     FROM daily_news n
@@ -81,21 +153,47 @@ router.get('/news', (req, res) => {
   return res.json({ news: rows.map((r) => ({ ...r, options: getOpts.all(r.id) })) })
 })
 
-router.post('/news', requireRole('Admin', 'Teacher'), (req, res) => {
+router.post('/news', requireRole('Admin', 'Teacher'), async (req, res) => {
   const b = req.body || {}
-  const cat = db.prepare('SELECT id FROM daily_news_categories WHERE name = ?').get(String(b.category_name || 'India'))
-  const lang = db.prepare('SELECT id FROM languages WHERE name = ? OR code = ?').get(String(b.language || 'English'), String(b.language || 'en'))
-  if (!cat || !lang || !b.headline || !b.summary || !b.source_name || !b.source_url || !b.pub_date) {
+  if (!b.headline || !b.summary || !b.source_name || !b.source_url || !b.pub_date) {
     return res.status(400).json({ error: 'Headline, summary, category, language, source name/URL, and pub_date are required.' })
   }
-  // Safe URL check (only http/https links allowed)
   if (!/^https?:\/\//i.test(String(b.source_url))) {
     return res.status(400).json({ error: 'Source URL must start with http:// or https://.' })
   }
   const status = req.user.role === 'Admin' ? 'Approved' : 'Pending Review'
-  const approvedBy = req.user.role === 'Admin' ? req.user.id : null
+  const approvedBy = req.user.role === 'Admin' ? Number(req.user.id) : null
   const band = ['6-7', '8-9', '10', '11-12'].includes(b.difficulty_band) ? b.difficulty_band : '8-9'
 
+  if (isPgConfigured()) {
+    const cat = await pgGet('SELECT id FROM daily_news_categories WHERE name = $1', [String(b.category_name || 'India')])
+    const lang = await pgGet('SELECT id FROM languages WHERE name = $1 OR code = $1', [String(b.language || 'English')])
+    if (!cat || !lang) return res.status(400).json({ error: 'Invalid category or language.' })
+    const row = await pgGet(
+      `INSERT INTO daily_news (category_id, language_id, difficulty_band, headline, summary, why_it_matters, interesting_fact, vocab_word, vocab_meaning, comprehension_question, thinking_prompt, source_name, source_url, pub_date, status, created_by, approved_by)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
+      [
+        cat.id, lang.id, band, String(b.headline).trim(), String(b.summary).trim(),
+        String(b.why_it_matters || '').trim(), String(b.interesting_fact || '').trim(),
+        String(b.vocab_word || '').trim(), String(b.vocab_meaning || '').trim(),
+        String(b.comprehension_question || '').trim(), String(b.thinking_prompt || '').trim(),
+        String(b.source_name).trim(), String(b.source_url).trim(), String(b.pub_date).trim(),
+        status, Number(req.user.id), approvedBy,
+      ]
+    )
+    if (Array.isArray(b.options)) {
+      for (let i = 0; i < b.options.length; i++) {
+        const txt = String(b.options[i] || '').trim()
+        if (txt) await pgQuery('INSERT INTO daily_news_options (news_id, option_text, is_correct) VALUES ($1, $2, $3)', [Number(row.id), txt, i === Number(b.correct_index || 0) ? 1 : 0])
+      }
+    }
+    logAudit(req.user.id, 'DAILY_NEWS_SUBMIT', 'daily_news', row?.id, `${status}: ${b.headline}`)
+    return res.status(201).json({ id: row?.id, status })
+  }
+
+  const cat = db.prepare('SELECT id FROM daily_news_categories WHERE name = ?').get(String(b.category_name || 'India'))
+  const lang = db.prepare('SELECT id FROM languages WHERE name = ? OR code = ?').get(String(b.language || 'English'), String(b.language || 'en'))
+  if (!cat || !lang) return res.status(400).json({ error: 'Invalid category or language.' })
   const r = db.prepare(`
     INSERT INTO daily_news (category_id, language_id, difficulty_band, headline, summary, why_it_matters, interesting_fact, vocab_word, vocab_meaning, comprehension_question, thinking_prompt, source_name, source_url, pub_date, status, created_by, approved_by)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -119,24 +217,35 @@ router.post('/news', requireRole('Admin', 'Teacher'), (req, res) => {
   return res.status(201).json({ id: r.lastInsertRowid, status })
 })
 
-router.patch('/news/:id/review', requireRole('Admin'), (req, res) => {
+router.patch('/news/:id/review', requireRole('Admin'), async (req, res) => {
   const decision = String(req.body?.status || '')
   if (!['Approved', 'Rejected'].includes(decision)) return res.status(400).json({ error: 'Invalid decision.' })
-  db.prepare('UPDATE daily_news SET status = ?, approved_by = ? WHERE id = ?').run(decision, req.user.id, Number(req.params.id))
+  if (isPgConfigured()) {
+    await pgQuery('UPDATE daily_news SET status = $1, approved_by = $2 WHERE id = $3', [decision, Number(req.user.id), Number(req.params.id)])
+  } else {
+    db.prepare('UPDATE daily_news SET status = ?, approved_by = ? WHERE id = ?').run(decision, req.user.id, Number(req.params.id))
+  }
   logAudit(req.user.id, 'DAILY_NEWS_REVIEW', 'daily_news', Number(req.params.id), decision)
   return res.json({ ok: true })
 })
 
-router.post('/news/:id/check', (req, res) => {
+router.post('/news/:id/check', async (req, res) => {
   const optId = Number(req.body?.option_id)
   const newsId = Number(req.params.id)
-  const opt = db.prepare(`
-    SELECT o.is_correct FROM daily_news_options o
-    JOIN daily_news n ON n.id = o.news_id
-    WHERE o.id = ? AND o.news_id = ? AND n.status = 'Approved'
-  `).get(optId, newsId)
+  const opt = isPgConfigured()
+    ? await pgGet(
+        `SELECT o.is_correct FROM daily_news_options o
+         JOIN daily_news n ON n.id = o.news_id
+         WHERE o.id = $1 AND o.news_id = $2 AND n.status = 'Approved'`,
+        [optId, newsId]
+      )
+    : db.prepare(`
+        SELECT o.is_correct FROM daily_news_options o
+        JOIN daily_news n ON n.id = o.news_id
+        WHERE o.id = ? AND o.news_id = ? AND n.status = 'Approved'
+      `).get(optId, newsId)
   if (!opt) return res.status(404).json({ error: 'Option not found.' })
-  return res.json({ correct: opt.is_correct === 1 })
+  return res.json({ correct: opt.is_correct === 1 || opt.is_correct === true })
 })
 
 // 4.7 AI Writing Assistant (explains corrections â€” never silently replaces student writing!)
