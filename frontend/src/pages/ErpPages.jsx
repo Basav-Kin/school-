@@ -728,44 +728,68 @@ export function StaffPage() {
   )
 }
 
-export function CommunicationPage({ user, activeChild }) {
+export function CommunicationPage({ user, activeChild, view }) {
   const isAdmin = user.role === 'Admin'
   const [tab, setTab] = useState('notices')
   const [notices, setNotices] = useState([])
   const [messages, setMessages] = useState([])
   const [contacts, setContacts] = useState([])
   const [complaints, setComplaints] = useState([])
-  const [noticeForm, setNoticeForm] = useState({ title: '', body: '', scope: 'School' })
+  const [noticeForm, setNoticeForm] = useState({ title: '', body: '', scope: view === 'tp-com-ann' || view === 'tp-cls-ann' ? 'Class' : 'School' })
   const [msgForm, setMsgForm] = useState({ recipient_id: '', body: '' })
+  const [subjectTag, setSubjectTag] = useState('General')
+  const [searchQuery, setSearchQuery] = useState('')
   const [ticketForm, setTicketForm] = useState({ category: 'Academics', description: '' })
   const [replyMap, setReplyMap] = useState({})
   const [msg, setMsg] = useState('')
   const [err, setErr] = useState('')
 
+  const parentContacts = contacts.filter((c) => c.role_name === 'Parent')
+  const visibleContacts = (view === 'tp-com-parents' || view === 'tp-com-class') ? parentContacts : contacts
+
   const load = () => {
-    api('/api/erp/notices').then((d) => setNotices(d.notices || [])).catch(() => {})
-    api('/api/erp/messages').then((d) => setMessages(d.messages || [])).catch(() => {})
+    setErr('')
+    api('/api/erp/notices').then((d) => setNotices(d.notices || [])).catch((e) => setErr(e.message))
+    api('/api/erp/messages').then((d) => setMessages(d.messages || [])).catch((e) => setErr(e.message))
     api('/api/erp/messages/contacts').then((d) => {
-      setContacts(d.contacts || [])
-      if (!msgForm.recipient_id && d.contacts?.[0]) setMsgForm((f) => ({ ...f, recipient_id: String(d.contacts[0].id) }))
-    }).catch(() => {})
-    api('/api/extras/complaints').then((d) => setComplaints(d.complaints || [])).catch(() => {})
+      const list = d.contacts || []
+      setContacts(list)
+      const preferred = (view === 'tp-com-parents' || view === 'tp-com-class')
+        ? list.filter((c) => c.role_name === 'Parent')
+        : list
+      if (preferred[0]) {
+        setMsgForm((f) => ({
+          ...f,
+          recipient_id: f.recipient_id && preferred.some((c) => String(c.id) === String(f.recipient_id))
+            ? f.recipient_id
+            : String(preferred[0].id),
+        }))
+      }
+    }).catch((e) => setErr(e.message))
+    if (!view) {
+      api('/api/extras/complaints').then((d) => setComplaints(d.complaints || [])).catch(() => {})
+    }
   }
-  useEffect(load, [])
+  useEffect(load, [view])
 
   async function postNotice(e) {
     e.preventDefault(); setMsg(''); setErr('')
     try {
-      await api('/api/erp/notices', { method: 'POST', body: JSON.stringify(noticeForm) })
-      setNoticeForm({ title: '', body: '', scope: 'School' })
-      setMsg('Notice published.')
+      const forcedScope = (view === 'tp-com-ann' || view === 'tp-cls-ann') ? 'Class' : (view === 'tp-com-notices' ? 'School' : noticeForm.scope)
+      await api('/api/erp/notices', { method: 'POST', body: JSON.stringify({ ...noticeForm, scope: forcedScope }) })
+      setNoticeForm({ title: '', body: '', scope: forcedScope })
+      setMsg(forcedScope === 'Class' ? 'Class announcement published.' : 'School notice published.')
       load()
     } catch (e2) { setErr(e2.message) }
   }
   async function sendMsg(e) {
     e.preventDefault(); setMsg(''); setErr('')
+    if (!msgForm.recipient_id) { setErr('Please select a recipient first.'); return }
     try {
-      await api('/api/erp/messages', { method: 'POST', body: JSON.stringify({ ...msgForm, student_id: activeChild?.id }) })
+      const finalBody = view === 'tp-com-subj' && subjectTag.trim()
+        ? `[${subjectTag.trim()}] ${msgForm.body}`
+        : msgForm.body
+      await api('/api/erp/messages', { method: 'POST', body: JSON.stringify({ recipient_id: msgForm.recipient_id, body: finalBody, student_id: activeChild?.id }) })
       setMsgForm((f) => ({ ...f, body: '' }))
       setMsg('Message sent.')
       load()
@@ -790,6 +814,233 @@ export function CommunicationPage({ user, activeChild }) {
       setMsg(`Request updated to ${status}.`)
       load()
     } catch (e2) { setErr(e2.message) }
+  }
+
+  if (view === 'tp-com-class') {
+    const filtered = parentContacts.filter((c) => !searchQuery.trim() || c.full_name.toLowerCase().includes(searchQuery.toLowerCase()))
+    return (
+      <div style={{ display: 'grid', gap: 16 }}>
+        <div className="page-header">
+          <div>
+            <h1>My Class Parents</h1>
+            <div className="muted">Directory of parent contacts you can message directly.</div>
+          </div>
+          <input placeholder="Search parent name…" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} style={{ maxWidth: 260 }} />
+        </div>
+        {msg && <div className="alert alert-ok">{msg}</div>}
+        {err && <div className="alert alert-error">{err}</div>}
+        <div className="grid-2">
+          <div className="card">
+            <h3 style={{ marginTop: 0 }}>Parents ({filtered.length})</h3>
+            <table className="table">
+              <thead><tr><th>Parent Name</th><th>Role</th><th>Action</th></tr></thead>
+              <tbody>
+                {filtered.map((c) => (
+                  <tr key={c.id}>
+                    <td><strong>{c.full_name}</strong></td>
+                    <td><span className="badge badge-blue">{c.role_name}</span></td>
+                    <td><button type="button" className="btn btn-sm btn-primary" onClick={() => setMsgForm((f) => ({ ...f, recipient_id: String(c.id) }))}>Message</button></td>
+                  </tr>
+                ))}
+                {filtered.length === 0 && <tr><td colSpan={3} className="muted">No parent accounts found.</td></tr>}
+              </tbody>
+            </table>
+          </div>
+          <div className="card">
+            <h3 style={{ marginTop: 0 }}>Quick Message</h3>
+            <form onSubmit={sendMsg} style={{ display: 'grid', gap: 8 }}>
+              <select value={msgForm.recipient_id} onChange={(e) => setMsgForm({ ...msgForm, recipient_id: e.target.value })}>
+                <option value="">Select parent…</option>
+                {parentContacts.map((c) => <option key={c.id} value={c.id}>{c.full_name}</option>)}
+              </select>
+              <textarea rows="3" placeholder="Write a message to parent…" value={msgForm.body} onChange={(e) => setMsgForm({ ...msgForm, body: e.target.value })} required />
+              <button className="btn btn-primary btn-sm" style={{ width: 'fit-content' }}>Send to Parent</button>
+            </form>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
+  if (view === 'tp-com-parents') {
+    const parentIds = new Set(parentContacts.map((c) => Number(c.id)))
+    const parentMsgs = messages.filter((m) => parentIds.has(Number(m.sender_id)) || parentIds.has(Number(m.recipient_id)))
+    return (
+      <div style={{ display: 'grid', gap: 16 }}>
+        <div className="page-header">
+          <div>
+            <h1>Parent Messages</h1>
+            <div className="muted">Direct one-to-one messages with parents.</div>
+          </div>
+        </div>
+        {msg && <div className="alert alert-ok">{msg}</div>}
+        {err && <div className="alert alert-error">{err}</div>}
+        <div className="card">
+          <h3 style={{ marginTop: 0 }}>Send Message to Parent</h3>
+          <form onSubmit={sendMsg} style={{ display: 'grid', gap: 8, marginBottom: 16, maxWidth: 640 }}>
+            <select value={msgForm.recipient_id} onChange={(e) => setMsgForm({ ...msgForm, recipient_id: e.target.value })}>
+              <option value="">Select parent…</option>
+              {visibleContacts.map((c) => <option key={c.id} value={c.id}>{c.full_name} ({c.role_name})</option>)}
+            </select>
+            <textarea rows="3" placeholder="Write a message to the parent…" value={msgForm.body} onChange={(e) => setMsgForm({ ...msgForm, body: e.target.value })} required />
+            <button className="btn btn-primary btn-sm" style={{ width: 'fit-content' }}>Send Message</button>
+          </form>
+          <h3 style={{ marginTop: 0 }}>Recent Parent Threads ({parentMsgs.length})</h3>
+          {parentMsgs.map((m) => (
+            <div key={m.id} style={{ padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
+              <div className="muted" style={{ fontSize: 12 }}>{m.sender_name} → {m.recipient_name} · {m.created_at ? new Date(m.created_at).toLocaleString() : ''}</div>
+              <div style={{ fontSize: 13.5 }}>{m.body}</div>
+            </div>
+          ))}
+          {parentMsgs.length === 0 && <div className="muted">No parent messages yet.</div>}
+        </div>
+      </div>
+    )
+  }
+
+  if (view === 'tp-com-subj') {
+    const subjMsgs = messages.filter((m) => String(m.body || '').startsWith('['))
+    return (
+      <div style={{ display: 'grid', gap: 16 }}>
+        <div className="page-header">
+          <div>
+            <h1>Subject-wise Communication</h1>
+            <div className="muted">Send subject-tagged updates to parents or staff.</div>
+          </div>
+        </div>
+        {msg && <div className="alert alert-ok">{msg}</div>}
+        {err && <div className="alert alert-error">{err}</div>}
+        <div className="card">
+          <form onSubmit={sendMsg} style={{ display: 'grid', gap: 8, marginBottom: 16, maxWidth: 640 }}>
+            <div className="form-row">
+              <input placeholder="Subject (e.g. Mathematics)" value={subjectTag} onChange={(e) => setSubjectTag(e.target.value)} required style={{ flex: 1 }} />
+              <select value={msgForm.recipient_id} onChange={(e) => setMsgForm({ ...msgForm, recipient_id: e.target.value })} style={{ flex: 1 }}>
+                <option value="">Select recipient…</option>
+                {contacts.map((c) => <option key={c.id} value={c.id}>{c.full_name} ({c.role_name})</option>)}
+              </select>
+            </div>
+            <textarea rows="3" placeholder="Subject update, homework reminder, or note…" value={msgForm.body} onChange={(e) => setMsgForm({ ...msgForm, body: e.target.value })} required />
+            <button className="btn btn-primary btn-sm" style={{ width: 'fit-content' }}>Send Subject Update</button>
+          </form>
+          <h3 style={{ marginTop: 0 }}>Subject-tagged Messages ({subjMsgs.length})</h3>
+          {subjMsgs.map((m) => (
+            <div key={m.id} style={{ padding: '8px 0', borderBottom: '1px solid var(--border)' }}>
+              <div className="muted" style={{ fontSize: 12 }}>{m.sender_name} → {m.recipient_name} · {m.created_at ? new Date(m.created_at).toLocaleString() : ''}</div>
+              <div style={{ fontSize: 13.5 }}>{m.body}</div>
+            </div>
+          ))}
+          {subjMsgs.length === 0 && <div className="muted">No subject-wise messages sent yet.</div>}
+        </div>
+      </div>
+    )
+  }
+
+  if (view === 'tp-com-ann' || view === 'tp-cls-ann') {
+    const classNotices = notices.filter((n) => n.scope === 'Class')
+    return (
+      <div style={{ display: 'grid', gap: 16 }}>
+        <div className="page-header">
+          <div>
+            <h1>Class Announcements</h1>
+            <div className="muted">Post announcements visible to class parents and students.</div>
+          </div>
+        </div>
+        {msg && <div className="alert alert-ok">{msg}</div>}
+        {err && <div className="alert alert-error">{err}</div>}
+        <div className="card">
+          {(isAdmin || user.role === 'Teacher') && (
+            <form onSubmit={postNotice} style={{ display: 'grid', gap: 8, marginBottom: 16, maxWidth: 680 }}>
+              <input placeholder="Announcement title" value={noticeForm.title} onChange={(e) => setNoticeForm({ ...noticeForm, title: e.target.value })} required />
+              <textarea rows="3" placeholder="Write class announcement…" value={noticeForm.body} onChange={(e) => setNoticeForm({ ...noticeForm, body: e.target.value })} required />
+              <button className="btn btn-primary btn-sm" style={{ width: 'fit-content' }}>Publish Class Announcement</button>
+            </form>
+          )}
+          <h3 style={{ marginTop: 0 }}>Published Class Announcements ({classNotices.length})</h3>
+          {classNotices.map((n) => (
+            <div key={n.id} style={{ padding: '10px 0', borderBottom: '1px solid var(--border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <strong>{n.title}</strong> <span className="badge badge-blue">Class</span>
+              </div>
+              <div style={{ margin: '4px 0', fontSize: 13.5 }}>{n.body}</div>
+              <div className="muted" style={{ fontSize: 12 }}>{n.author_name}</div>
+            </div>
+          ))}
+          {classNotices.length === 0 && <div className="muted">No class announcements yet.</div>}
+        </div>
+      </div>
+    )
+  }
+
+  if (view === 'tp-com-notices') {
+    const schoolNotices = notices.filter((n) => n.scope === 'School')
+    return (
+      <div style={{ display: 'grid', gap: 16 }}>
+        <div className="page-header">
+          <div>
+            <h1>School Notices</h1>
+            <div className="muted">Official school-wide circulars and announcements.</div>
+          </div>
+        </div>
+        {msg && <div className="alert alert-ok">{msg}</div>}
+        {err && <div className="alert alert-error">{err}</div>}
+        <div className="card">
+          {isAdmin && (
+            <form onSubmit={postNotice} style={{ display: 'grid', gap: 8, marginBottom: 16, maxWidth: 680 }}>
+              <input placeholder="Notice title" value={noticeForm.title} onChange={(e) => setNoticeForm({ ...noticeForm, title: e.target.value })} required />
+              <textarea rows="3" placeholder="Write school-wide notice…" value={noticeForm.body} onChange={(e) => setNoticeForm({ ...noticeForm, body: e.target.value })} required />
+              <button className="btn btn-primary btn-sm" style={{ width: 'fit-content' }}>Publish School Notice</button>
+            </form>
+          )}
+          <h3 style={{ marginTop: 0 }}>School Notice Board ({schoolNotices.length})</h3>
+          {schoolNotices.map((n) => (
+            <div key={n.id} style={{ padding: '10px 0', borderBottom: '1px solid var(--border)' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                <strong>{n.title}</strong> <span className="badge badge-blue">School</span>
+              </div>
+              <div style={{ margin: '4px 0', fontSize: 13.5 }}>{n.body}</div>
+              <div className="muted" style={{ fontSize: 12 }}>{n.author_name}</div>
+            </div>
+          ))}
+          {schoolNotices.length === 0 && <div className="muted">No school notices published yet.</div>}
+        </div>
+      </div>
+    )
+  }
+
+  if (view === 'tp-com-hist') {
+    const filtered = messages.filter((m) => {
+      const q = searchQuery.trim().toLowerCase()
+      if (!q) return true
+      return `${m.sender_name} ${m.recipient_name} ${m.body}`.toLowerCase().includes(q)
+    })
+    return (
+      <div style={{ display: 'grid', gap: 16 }}>
+        <div className="page-header">
+          <div>
+            <h1>Message History</h1>
+            <div className="muted">Full log of all messages sent and received.</div>
+          </div>
+          <input placeholder="Search messages or people…" value={searchQuery} onChange={(e) => setSearchQuery(e.target.value)} style={{ maxWidth: 280 }} />
+        </div>
+        {err && <div className="alert alert-error">{err}</div>}
+        <div className="card">
+          <table className="table">
+            <thead><tr><th>From</th><th>To</th><th>Message</th><th>Date</th></tr></thead>
+            <tbody>
+              {filtered.map((m) => (
+                <tr key={m.id}>
+                  <td><strong>{m.sender_name}</strong></td>
+                  <td>{m.recipient_name}</td>
+                  <td>{m.body}</td>
+                  <td className="muted" style={{ fontSize: 12 }}>{m.created_at ? new Date(m.created_at).toLocaleString() : '—'}</td>
+                </tr>
+              ))}
+              {filtered.length === 0 && <tr><td colSpan={4} className="muted">No matching messages found.</td></tr>}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    )
   }
 
   return (

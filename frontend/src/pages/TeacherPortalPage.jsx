@@ -129,7 +129,7 @@ export default function TeacherPortalPage({ view, user, onNavigate, onLogout, na
     return <MarksPage user={user} />
   }
   if (view.startsWith('tp-com-') || view === 'tp-cls-ann') {
-    return <CommunicationPage user={user} />
+    return <CommunicationPage user={user} view={view} />
   }
 
   async function doCheckin(action) {
