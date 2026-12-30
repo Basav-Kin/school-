@@ -1,5 +1,6 @@
 import crypto from 'node:crypto'
 import { db } from './db.js'
+import { isPgConfigured, pgAll, pgGet, pgRun } from './pgDb.js'
 import { hashPassword, logAudit } from './auth.js'
 
 export const SUB_ADMIN_PERMISSIONS = [
@@ -75,6 +76,7 @@ const DEFAULT_SYSTEM_SETTINGS = [
 ]
 
 export function initRootAdmin() {
+  if (isPgConfigured()) return
   // Add is_root_admin, token_version, and Sub Admin profile columns safely if missing
   const cols = db.prepare('PRAGMA table_info(users)').all().map((c) => c.name)
   if (!cols.includes('is_root_admin')) {
@@ -718,12 +720,49 @@ export function hasModuleAction(userId, moduleKey, action) {
 }
 
 export function getSystemSetting(key, fallback = '') {
+  if (isPgConfigured()) return fallback
   try {
     const row = db.prepare('SELECT value FROM system_settings WHERE key = ?').get(String(key))
     return row ? row.value : fallback
   } catch {
     return fallback
   }
+}
+
+export async function getSystemSettingPg(key, fallback = '') {
+  try {
+    const row = await pgGet('SELECT value FROM system_settings WHERE key = $1', [String(key)])
+    return row ? row.value : fallback
+  } catch {
+    return fallback
+  }
+}
+
+export async function getSubAdminAccessPg(userId, isRootAdmin = false) {
+  if (isRootAdmin) {
+    return {
+      permissions: SUB_ADMIN_PERMISSIONS.map((p) => p.key),
+      allowed_sections: ADMIN_SECTIONS.map((s) => s.id),
+    }
+  }
+  const permissions = (
+    await pgAll('SELECT permission_key FROM sub_admin_permissions WHERE user_id = $1 ORDER BY permission_key', [Number(userId)])
+  ).map((r) => r.permission_key)
+  const allowed_sections = (
+    await pgAll('SELECT section_id FROM sub_admin_sections WHERE user_id = $1 ORDER BY section_id', [Number(userId)])
+  ).map((r) => r.section_id)
+  return { permissions, allowed_sections }
+}
+
+export async function hasModuleActionPg(userId, moduleKey, action, isRootAdmin = false) {
+  if (isRootAdmin) return true
+  if (!VALID_MODULE_KEYS.has(moduleKey) || !PERMISSION_ACTIONS.includes(action)) return false
+  const col = `can_${action}`
+  const row = await pgGet(
+    `SELECT ${col} AS ok FROM sub_admin_module_permissions WHERE user_id = $1 AND module_key = $2`,
+    [Number(userId), moduleKey]
+  )
+  return Boolean(row?.ok) && Number(row.ok) !== 0
 }
 
 export function validatePasswordPolicy(password) {
