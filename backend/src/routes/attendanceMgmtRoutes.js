@@ -1,9 +1,10 @@
 import { Router } from 'express'
 import { db } from '../db.js'
 import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
-import { canAccessStudent, getTeacherDivisionIds, logAudit, requireAuth, requireModulePermission, requireRole } from '../auth.js'
+import { canAccessStudent, canAccessStudentPg, getTeacherDivisionIds, getTeacherDivisionIdsPg, logAudit, requireAuth, requireModulePermission, requireRole } from '../auth.js'
 
 export function initAttendanceMgmt() {
+  if (isPgConfigured()) return
   const attCols = db.prepare('PRAGMA table_info(attendance)').all().map((c) => c.name)
   if (attCols.length > 0 && !attCols.includes('remarks')) {
     db.exec("ALTER TABLE attendance ADD COLUMN remarks TEXT DEFAULT '';")
@@ -107,13 +108,50 @@ const router = Router()
 router.use(requireAuth)
 
 // Student-wise full attendance profile (strictly scoped: Admin/Teacher OR student's own Parent ONLY!)
-router.get('/student-profile/:studentId', (req, res) => {
+router.get('/student-profile/:studentId', async (req, res) => {
   const sid = Number(req.params.studentId)
   if (!Number.isInteger(sid)) return res.status(400).json({ error: 'Invalid student id.' })
+  const month = /^\d{4}-\d{2}$/.test(String(req.query.month || '')) ? String(req.query.month) : new Date().toISOString().slice(0, 7)
+  if (isPgConfigured()) {
+    if (!(await canAccessStudentPg(req.user, sid))) {
+      return res.status(403).json({ error: 'Forbidden: you can only view attendance for your own linked child.' })
+    }
+    const student = await pgGet(`
+      SELECT s.id, s.full_name, s.reg_no, s.status, se.roll_no, st.label AS standard_label, d.name AS division_name, st.label || '-' || d.name AS class_label
+      FROM students s LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+      LEFT JOIN divisions d ON d.id = se.division_id LEFT JOIN standards st ON st.id = d.standard_id WHERE s.id = $1
+    `, [sid]).catch(() => null)
+    if (!student) return res.status(404).json({ error: 'Student not found.' })
+    const history = await pgAll(`
+      SELECT a.id, a.date, ast.name AS status, COALESCE(a.remarks, '') AS remarks, COALESCE(a.is_submitted, FALSE) AS is_submitted, u.full_name AS marked_by_name
+      FROM attendance a JOIN attendance_statuses ast ON ast.id = a.status_id LEFT JOIN users u ON u.id = a.marked_by
+      WHERE a.student_id = $1 ORDER BY a.date DESC
+    `, [sid]).catch(() => [])
+    const corrections = await pgAll(`
+      SELECT c.id, a.date, cur.name AS current_status, req.name AS requested_status, c.reason, c.status, c.created_at, u.full_name AS requested_by_name
+      FROM attendance_corrections c JOIN attendance a ON a.id = c.attendance_id
+      JOIN attendance_statuses cur ON cur.id = a.status_id JOIN attendance_statuses req ON req.id = c.requested_status_id
+      LEFT JOIN users u ON u.id = c.requested_by WHERE a.student_id = $1 ORDER BY c.id DESC
+    `, [sid]).catch(() => [])
+    const countBy = (list, names) => list.filter((r) => names.includes(r.status)).length
+    const totalWorking = history.length
+    const presentDays = countBy(history, ['Present'])
+    const absentDays = countBy(history, ['Absent'])
+    const leaveDays = countBy(history, ['Approved Leave'])
+    const lateDays = countBy(history, ['Late'])
+    const halfDays = countBy(history, ['Half-day'])
+    const annualPct = totalWorking > 0 ? Math.round(((presentDays + lateDays + halfDays) / totalWorking) * 100) : 0
+    const monthHist = history.filter((r) => String(r.date).startsWith(month))
+    const monthlyPct = monthHist.length > 0 ? Math.round((countBy(monthHist, ['Present', 'Late', 'Half-day']) / monthHist.length) * 100) : 0
+    return res.json({
+      student, month,
+      summary: { total_working_days: totalWorking, present_days: presentDays, absent_days: absentDays, approved_leave_days: leaveDays, late_arrivals: lateDays, half_days: halfDays, monthly_pct: monthlyPct, annual_pct: annualPct },
+      history, corrections,
+    })
+  }
   if (!canAccessStudent(req.user, sid)) {
     return res.status(403).json({ error: 'Forbidden: you can only view attendance for your own linked child.' })
   }
-  const month = /^\d{4}-\d{2}$/.test(String(req.query.month || '')) ? String(req.query.month) : new Date().toISOString().slice(0, 7)
 
   const student = db.prepare(`
     SELECT s.id, s.full_name, s.reg_no, s.status,
@@ -209,7 +247,7 @@ function getDateRange(startStr, endStr) {
 }
 
 // Parent-accessible: submit leave request for own linked child
-router.post('/parent-leaves', (req, res) => {
+router.post('/parent-leaves', async (req, res) => {
   const sid = Number(req.body?.student_id)
   const leaveDate = String(req.body?.leave_date || '').trim()
   const endDate = String(req.body?.end_date || leaveDate).trim()
@@ -219,10 +257,20 @@ router.post('/parent-leaves', (req, res) => {
   if (!Number.isInteger(sid) || !/^\d{4}-\d{2}-\d{2}$/.test(leaveDate) || !reason) {
     return res.status(400).json({ error: 'Child, from date, and reason are required.' })
   }
+  const safeEnd = /^\d{4}-\d{2}-\d{2}$/.test(endDate) && endDate >= leaveDate ? endDate : leaveDate
+  if (isPgConfigured()) {
+    if (!(await canAccessStudentPg(req.user, sid))) return res.status(403).json({ error: 'Forbidden: you can only submit leave for your own linked child.' })
+    const r = await pgGet(
+      `INSERT INTO student_leaves (student_id, leave_date, end_date, reason, status, requested_by, attachment_file_id)
+       VALUES ($1, $2, $3, $4, 'Pending', $5, $6) RETURNING id`,
+      [sid, leaveDate, safeEnd, reason, req.user.id, attachmentFileId]
+    )
+    logAudit(req.user.id, 'PARENT_LEAVE_REQUEST', 'student_leaves', r?.id, `${leaveDate}..${safeEnd}: ${reason}`)
+    return res.status(201).json({ ok: true, id: Number(r?.id) })
+  }
   if (!canAccessStudent(req.user, sid)) {
     return res.status(403).json({ error: 'Forbidden: you can only submit leave for your own linked child.' })
   }
-  const safeEnd = /^\d{4}-\d{2}-\d{2}$/.test(endDate) && endDate >= leaveDate ? endDate : leaveDate
   const r = db.prepare(`
     INSERT INTO student_leaves (student_id, leave_date, end_date, reason, status, requested_by, attachment_file_id, attachment_name)
     VALUES (?, ?, ?, ?, 'Pending', ?, ?, ?)
@@ -232,7 +280,18 @@ router.post('/parent-leaves', (req, res) => {
 })
 
 // Parent-accessible: list own linked children's leaves
-router.get('/parent-leaves', (req, res) => {
+router.get('/parent-leaves', async (req, res) => {
+  if (isPgConfigured()) {
+    const all = await pgAll(`
+      SELECT l.*, s.full_name AS student_name, s.reg_no, rev.full_name AS reviewed_by_name
+      FROM student_leaves l JOIN students s ON s.id = l.student_id LEFT JOIN users rev ON rev.id = l.reviewed_by ORDER BY l.id DESC
+    `).catch(() => [])
+    const leaves = []
+    for (const r of all) {
+      if (await canAccessStudentPg(req.user, r.student_id)) leaves.push(r)
+    }
+    return res.json({ leaves })
+  }
   const rows = db.prepare(`
     SELECT l.*, s.full_name AS student_name, s.reg_no, rev.full_name AS reviewed_by_name
     FROM student_leaves l
@@ -244,7 +303,18 @@ router.get('/parent-leaves', (req, res) => {
 })
 
 // Parent-accessible: list own linked children's low-attendance warning notices
-router.get('/parent-warnings', (req, res) => {
+router.get('/parent-warnings', async (req, res) => {
+  if (isPgConfigured()) {
+    const all = await pgAll(`
+      SELECT w.*, s.full_name AS student_name, s.reg_no
+      FROM low_attendance_warnings w JOIN students s ON s.id = w.student_id ORDER BY w.id DESC
+    `).catch(() => [])
+    const warnings = []
+    for (const r of all) {
+      if (await canAccessStudentPg(req.user, r.student_id)) warnings.push(r)
+    }
+    return res.json({ warnings })
+  }
   const rows = db.prepare(`
     SELECT w.*, s.full_name AS student_name, s.reg_no
     FROM low_attendance_warnings w
@@ -255,8 +325,17 @@ router.get('/parent-warnings', (req, res) => {
 })
 
 // Parent-accessible: acknowledge a warning notice
-router.post('/warnings/:id/acknowledge', (req, res) => {
+router.post('/warnings/:id/acknowledge', async (req, res) => {
   const id = Number(req.params.id)
+  if (isPgConfigured()) {
+    const row = await pgGet('SELECT * FROM low_attendance_warnings WHERE id = $1', [id])
+    if (!row) return res.status(404).json({ error: 'Warning notice not found.' })
+    if (!(await canAccessStudentPg(req.user, row.student_id))) return res.status(403).json({ error: 'Forbidden: you can only acknowledge notices for your own linked child.' })
+    const now = new Date().toISOString()
+    await pgQuery('UPDATE low_attendance_warnings SET acknowledged = TRUE, acknowledged_at = $1 WHERE id = $2', [now, id])
+    logAudit(req.user.id, 'WARNING_NOTICE_ACKNOWLEDGE', 'low_attendance_warnings', id, `student=${row.student_id}`)
+    return res.json({ ok: true, id, acknowledged: 1, acknowledged_at: now })
+  }
   const row = db.prepare('SELECT * FROM low_attendance_warnings WHERE id = ?').get(id)
   if (!row) return res.status(404).json({ error: 'Warning notice not found.' })
   if (!canAccessStudent(req.user, row.student_id)) {
@@ -535,9 +614,36 @@ router.get('/low-attendance', (req, res) => {
 })
 
 // Generate & send supportive low-attendance warning notice to parent
-router.post('/warnings', (req, res) => {
+router.post('/warnings', async (req, res) => {
   const sid = Number(req.body?.student_id)
   if (!Number.isInteger(sid)) return res.status(400).json({ error: 'Valid student_id required.' })
+
+  if (isPgConfigured()) {
+    const sRow = await pgGet("SELECT value FROM attendance_settings WHERE key = 'low_attendance_threshold'").catch(() => null)
+    const threshold = Number(req.body?.threshold_pct || sRow?.value || 75)
+    const stu = await pgGet(`
+      SELECT s.id, s.full_name, s.reg_no, st.label || '-' || d.name AS class_label,
+             pu.id AS parent_user_id, pu.full_name AS parent_name,
+             COUNT(CASE WHEN ast.name IN ('Present', 'Absent', 'Late', 'Half-day') THEN 1 END)::int AS working_days,
+             COALESCE(SUM(CASE WHEN ast.name IN ('Present', 'Late', 'Half-day') THEN 1 ELSE 0 END), 0)::int AS present_days
+      FROM students s
+      LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+      LEFT JOIN divisions d ON d.id = se.division_id LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN parent_students ps ON ps.student_id = s.id LEFT JOIN users pu ON pu.id = ps.parent_user_id
+      LEFT JOIN attendance a ON a.student_id = s.id LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+      WHERE s.id = $1 GROUP BY s.id, st.label, d.name, pu.id, pu.full_name
+    `, [sid]).catch(() => null)
+    if (!stu) return res.status(404).json({ error: 'Student not found.' })
+    const pct = stu.working_days > 0 ? Math.round((stu.present_days / stu.working_days) * 100) : 0
+    const message = String(req.body?.message || '').trim() ||
+      `Dear ${stu.parent_name || 'Parent'}, ${stu.full_name}'s (${stu.class_label}) current attendance is ${pct}%, which is below our school's supportive guidance threshold of ${threshold}%.`
+    if (stu.parent_user_id) {
+      await pgQuery(`INSERT INTO platform_notifications (event_id, recipient_user_id, notif_type, title, body) VALUES (NULL, $1, 'LOW_ATTENDANCE_WARNING', $2, $3)`, [stu.parent_user_id, `Attendance Support Notice — ${stu.full_name} (${pct}%)`, message]).catch(() => {})
+    }
+    const r = await pgGet(`INSERT INTO low_attendance_warnings (student_id, parent_user_id, attendance_pct, threshold_pct, message, sent_by) VALUES ($1, $2, $3, $4, $5, $6) RETURNING id`, [sid, stu.parent_user_id || null, pct, threshold, message, req.user.id])
+    logAudit(req.user.id, 'LOW_ATTENDANCE_WARNING_SEND', 'low_attendance_warnings', r?.id, `student=${sid} pct=${pct}%`)
+    return res.status(201).json({ ok: true, id: Number(r?.id), attendance_pct: pct, notification_channels: { in_app: stu.parent_user_id ? 'delivered' : 'no_parent_account', email: 'not_configured', sms: 'not_configured', push: 'not_configured' } })
+  }
 
   const settings = getSettingsMap()
   const threshold = Number(req.body?.threshold_pct || settings.low_attendance_threshold || 75)
@@ -593,7 +699,22 @@ router.post('/warnings', (req, res) => {
   })
 })
 
-router.get('/warnings', (req, res) => {
+router.get('/warnings', async (req, res) => {
+  if (isPgConfigured()) {
+    const teacherDivs = req.user.role === 'Teacher' ? await getTeacherDivisionIdsPg(req.user.id) : null
+    if (teacherDivs && teacherDivs.length === 0) return res.json({ warnings: [] })
+    const whereDiv = teacherDivs ? `WHERE se.division_id IN (${teacherDivs.map((_, i) => `$${i + 1}`).join(',')})` : ''
+    const rows = await pgAll(`
+      SELECT w.*, s.full_name AS student_name, s.reg_no, st.label || '-' || d.name AS class_label,
+             pu.full_name AS parent_name, pu.email AS parent_email, su.full_name AS sent_by_name
+      FROM low_attendance_warnings w JOIN students s ON s.id = w.student_id
+      LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+      LEFT JOIN divisions d ON d.id = se.division_id LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN users pu ON pu.id = w.parent_user_id LEFT JOIN users su ON su.id = w.sent_by
+      ${whereDiv} ORDER BY w.id DESC
+    `, teacherDivs || []).catch(() => [])
+    return res.json({ warnings: rows })
+  }
   const teacherDivs = req.user.role === 'Teacher' ? getTeacherDivisionIds(req.user.id) : null
   if (teacherDivs && teacherDivs.length === 0) return res.json({ warnings: [] })
   const whereDiv = teacherDivs ? `WHERE se.division_id IN (${teacherDivs.map(() => '?').join(',')})` : ''
@@ -878,7 +999,13 @@ router.get('/class-view', (req, res) => {
 })
 
 // Metadata for Mark Student Attendance selectors
-router.get('/meta', (_req, res) => {
+router.get('/meta', async (_req, res) => {
+  if (isPgConfigured()) {
+    const academicYears = await pgAll('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC').catch(() => [])
+    const standards = await pgAll('SELECT id, std_number, label FROM standards ORDER BY std_number').catch(() => [])
+    const divisions = await pgAll(`SELECT d.id, d.standard_id, d.name, st.std_number, st.label || '-' || d.name AS class_label FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name`).catch(() => [])
+    return res.json({ academic_years: academicYears, standards, divisions })
+  }
   const academicYears = db.prepare('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC').all()
   const standards = db.prepare('SELECT id, std_number, label FROM standards ORDER BY std_number').all()
   const divisions = db.prepare(`
@@ -1289,7 +1416,7 @@ router.get('/leaves', async (_req, res) => {
   return res.json({ leaves: rows })
 })
 
-router.post('/leaves', (req, res) => {
+router.post('/leaves', async (req, res) => {
   const sid = Number(req.body?.student_id)
   const leaveDate = String(req.body?.leave_date || '').trim()
   const endDate = String(req.body?.end_date || leaveDate).trim()
@@ -1300,6 +1427,15 @@ router.post('/leaves', (req, res) => {
     return res.status(400).json({ error: 'Student, date, and reason required.' })
   }
   const safeEnd = /^\d{4}-\d{2}-\d{2}$/.test(endDate) && endDate >= leaveDate ? endDate : leaveDate
+  if (isPgConfigured()) {
+    const r = await pgGet(
+      `INSERT INTO student_leaves (student_id, leave_date, end_date, reason, status, requested_by, attachment_file_id)
+       VALUES ($1, $2, $3, $4, 'Pending', $5, $6) RETURNING id`,
+      [sid, leaveDate, safeEnd, reason, req.user.id, attachmentFileId]
+    )
+    logAudit(req.user.id, 'STUDENT_LEAVE_REQUEST', 'student_leaves', r?.id, `${leaveDate}: ${reason}`)
+    return res.status(201).json({ ok: true, id: Number(r?.id) })
+  }
   const r = db.prepare(`
     INSERT INTO student_leaves (student_id, leave_date, end_date, reason, status, requested_by, attachment_file_id, attachment_name)
     VALUES (?, ?, ?, ?, 'Pending', ?, ?, ?)
@@ -1308,11 +1444,39 @@ router.post('/leaves', (req, res) => {
   return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
 })
 
-router.patch('/leaves/:id', requireModulePermission('Attendance', 'approve'), (req, res) => {
+router.patch('/leaves/:id', requireModulePermission('Attendance', 'approve'), async (req, res) => {
   const id = Number(req.params.id)
   const status = String(req.body?.status || '')
   const reviewNote = String(req.body?.review_note || '').trim().slice(0, 200)
   if (!['Approved', 'Rejected'].includes(status)) return res.status(400).json({ error: 'Invalid status.' })
+
+  if (isPgConfigured()) {
+    const leave = await pgGet('SELECT * FROM student_leaves WHERE id = $1', [id])
+    if (!leave) return res.status(404).json({ error: 'Leave request not found.' })
+    await pgQuery('UPDATE student_leaves SET status = $1, reviewed_by = $2, review_note = $3 WHERE id = $4', [status, req.user.id, reviewNote, id])
+    let syncedDates = 0
+    if (status === 'Approved') {
+      const leaveStatusId = (await pgGet("SELECT id FROM attendance_statuses WHERE name = 'Approved Leave'").catch(() => null))?.id
+      const enrollment = await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' LIMIT 1", [leave.student_id]).catch(() => null)
+      if (leaveStatusId && enrollment) {
+        for (const d of getDateRange(String(leave.leave_date).slice(0, 10), String(leave.end_date || leave.leave_date).slice(0, 10))) {
+          await pgQuery(`
+            INSERT INTO attendance (student_id, division_id, date, status_id, remarks, is_submitted, submitted_at, marked_by)
+            VALUES ($1, $2, $3, $4, $5, TRUE, NOW(), $6)
+            ON CONFLICT(student_id, date) DO UPDATE SET status_id = EXCLUDED.status_id, remarks = EXCLUDED.remarks, marked_by = EXCLUDED.marked_by
+          `, [leave.student_id, enrollment.division_id, d, leaveStatusId, `Approved Leave: ${leave.reason}`, req.user.id]).catch(() => {})
+          syncedDates += 1
+        }
+      }
+    }
+    const parents = await pgAll('SELECT parent_user_id FROM parent_students WHERE student_id = $1', [leave.student_id]).catch(() => [])
+    const stuName = (await pgGet('SELECT full_name FROM students WHERE id = $1', [leave.student_id]).catch(() => null))?.full_name || 'Student'
+    for (const p of parents) {
+      await pgQuery(`INSERT INTO platform_notifications (event_id, recipient_user_id, notif_type, title, body) VALUES (NULL, $1, $2, $3, $4)`, [p.parent_user_id, `LEAVE_${status.toUpperCase()}`, `Leave ${status} — ${stuName}`, `Leave request for ${stuName} was ${status.toLowerCase()}.${reviewNote ? ` Note: ${reviewNote}` : ''}`]).catch(() => {})
+    }
+    logAudit(req.user.id, 'STUDENT_LEAVE_REVIEW', 'student_leaves', id, `${status} synced=${syncedDates}`)
+    return res.json({ ok: true, status, synced_dates: syncedDates })
+  }
 
   const leave = db.prepare('SELECT * FROM student_leaves WHERE id = ?').get(id)
   if (!leave) return res.status(404).json({ error: 'Leave request not found.' })
@@ -1369,7 +1533,7 @@ router.get('/settings', async (_req, res) => {
   return res.json({ settings: getSettingsMap() })
 })
 
-router.put('/settings', requireModulePermission('Attendance', 'edit'), (req, res) => {
+router.put('/settings', requireModulePermission('Attendance', 'edit'), async (req, res) => {
   const allowed = new Set([
     'low_attendance_threshold',
     'defaulter_threshold',
@@ -1381,6 +1545,21 @@ router.put('/settings', requireModulePermission('Attendance', 'edit'), (req, res
     'allow_teacher_correction_request',
   ])
   const input = req.body?.settings || req.body || {}
+  if (isPgConfigured()) {
+    for (const [k, v] of Object.entries(input)) {
+      if (!allowed.has(k)) continue
+      await pgQuery(
+        `INSERT INTO attendance_settings (key, value, updated_at) VALUES ($1, $2, NOW()::TEXT)
+         ON CONFLICT(key) DO UPDATE SET value = EXCLUDED.value, updated_at = NOW()::TEXT`,
+        [k, String(v).slice(0, 120)]
+      )
+    }
+    logAudit(req.user.id, 'ATTENDANCE_SETTINGS_UPDATE', 'attendance_settings', null, JSON.stringify(input))
+    const rows = await pgAll('SELECT key, value FROM attendance_settings').catch(() => [])
+    const settings = {}
+    for (const r of rows) settings[r.key] = r.value
+    return res.json({ ok: true, settings })
+  }
   const upsert = db.prepare(`
     INSERT INTO attendance_settings (key, value, updated_at) VALUES (?, ?, datetime('now'))
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
