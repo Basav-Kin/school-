@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { Router } from 'express'
 import { db } from '../db.js'
-import { isPgConfigured, pgAll, pgGet } from '../pgDb.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import { logAudit, requireAuth, requireRole, hashPassword } from '../auth.js'
 import {
   ADMIN_SECTIONS,
@@ -531,9 +531,20 @@ router.post('/sub-admins/:id/suspend', (req, res) => {
 })
 
 // Revoke Sessions: immediately log the account out from all devices without disabling it
-router.post('/sub-admins/:id/revoke-sessions', (req, res) => {
+router.post('/sub-admins/:id/revoke-sessions', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+  if (isPgConfigured()) {
+    const target = await pgGet('SELECT id, email, is_root_admin FROM users WHERE id = $1', [targetId])
+    if (!target) return res.status(404).json({ error: 'Account not found.' })
+    if (target.is_root_admin === true) {
+      return res.status(403).json({ error: 'System-protected Root Admin sessions are locked.' })
+    }
+    await pgQuery('UPDATE users SET token_version = COALESCE(token_version, 1) + 1 WHERE id = $1', [targetId])
+    await pgQuery('UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL', [targetId])
+    logAudit(req.user.id, 'SUB_ADMIN_SESSIONS_REVOKED', 'users', targetId, `All device sessions revoked for ${target.email}`)
+    return res.json({ ok: true, message: `All active sessions revoked for ${target.email}.` })
+  }
   if (isRootAdminUser(targetId)) {
     return res.status(403).json({ error: 'System-protected Root Admin sessions are locked.' })
   }
@@ -547,7 +558,20 @@ router.post('/sub-admins/:id/revoke-sessions', (req, res) => {
 })
 
 // View active devices & sessions across all users
-router.get('/sessions', (_req, res) => {
+router.get('/sessions', async (_req, res) => {
+  if (isPgConfigured()) {
+    const sessions = await pgAll(`
+      SELECT s.id, s.user_id, s.device_label, s.ip_address, s.created_at, s.last_seen_at,
+             u.full_name, u.email, r.name AS role_name, u.is_root_admin
+      FROM user_sessions s
+      JOIN users u ON u.id = s.user_id
+      JOIN roles r ON r.id = u.role_id
+      WHERE s.revoked_at IS NULL
+      ORDER BY s.last_seen_at DESC
+      LIMIT 100
+    `)
+    return res.json({ sessions })
+  }
   const sessions = db.prepare(`
     SELECT s.id, s.user_id, s.device_label, s.ip_address, s.created_at, s.last_seen_at,
            u.full_name, u.email, r.name AS role_name, u.is_root_admin
@@ -562,9 +586,16 @@ router.get('/sessions', (_req, res) => {
 })
 
 // Revoke one specific device session
-router.delete('/sessions/:id', (req, res) => {
+router.delete('/sessions/:id', async (req, res) => {
   const sid = Number(req.params.id)
   if (!Number.isInteger(sid)) return res.status(400).json({ error: 'Invalid session id.' })
+  if (isPgConfigured()) {
+    const sess = await pgGet('SELECT id, user_id, device_label FROM user_sessions WHERE id = $1', [sid])
+    if (!sess) return res.status(404).json({ error: 'Session not found.' })
+    await pgQuery('UPDATE user_sessions SET revoked_at = NOW() WHERE id = $1', [sid])
+    logAudit(req.user.id, 'SESSION_REVOKED', 'user_sessions', sid, `user=${sess.user_id} device=${sess.device_label}`)
+    return res.json({ ok: true })
+  }
   const sess = db.prepare('SELECT id, user_id, device_label FROM user_sessions WHERE id = ?').get(sid)
   if (!sess) return res.status(404).json({ error: 'Session not found.' })
   db.prepare("UPDATE user_sessions SET revoked_at = datetime('now') WHERE id = ?").run(sid)
@@ -573,9 +604,28 @@ router.delete('/sessions/:id', (req, res) => {
 })
 
 // Activate or deactivate account (immediately revokes live sessions on disable)
-router.patch('/users/:id/status', (req, res) => {
+router.patch('/users/:id/status', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+
+  if (isPgConfigured()) {
+    const target = await pgGet('SELECT id, is_root_admin FROM users WHERE id = $1', [targetId])
+    if (!target) return res.status(404).json({ error: 'Account not found.' })
+    if (target.is_root_admin === true) {
+      logAudit(req.user.id, 'ROOT_ADMIN_PROTECT_BLOCKED', 'users', targetId, 'Blocked attempt to deactivate Root Admin')
+      return res.status(403).json({ error: 'System-protected Root Admin cannot be deactivated or modified.' })
+    }
+    const isActiveBool = Boolean(req.body?.is_active)
+    const nextStatus = isActiveBool ? 'Active' : 'Suspended'
+    await pgQuery(
+      `UPDATE users
+       SET is_active = $1, account_status = $2, token_version = COALESCE(token_version, 1) + 1
+       WHERE id = $3`,
+      [isActiveBool, nextStatus, targetId]
+    )
+    logAudit(req.user.id, isActiveBool ? 'USER_ACTIVATED' : 'USER_DEACTIVATED', 'users', targetId, `status=${nextStatus}`)
+    return res.json({ ok: true, account_status: nextStatus })
+  }
 
   if (isRootAdminUser(targetId)) {
     logAudit(req.user.id, 'ROOT_ADMIN_PROTECT_BLOCKED', 'users', targetId, 'Blocked attempt to deactivate Root Admin')
@@ -597,9 +647,37 @@ router.patch('/users/:id/status', (req, res) => {
 })
 
 // Delete: revoke Sub Admin access & ARCHIVE record (preserves audit trail)
-router.delete('/users/:id', (req, res) => {
+router.delete('/users/:id', async (req, res) => {
   const targetId = Number(req.params.id)
   if (!Number.isInteger(targetId)) return res.status(400).json({ error: 'Invalid user id.' })
+
+  if (isPgConfigured()) {
+    const target = await pgGet(
+      `SELECT u.id, u.email, u.is_root_admin, r.name AS role_name
+       FROM users u JOIN roles r ON r.id = u.role_id
+       WHERE u.id = $1`,
+      [targetId]
+    )
+    if (!target) return res.status(404).json({ error: 'Account not found.' })
+    if (target.is_root_admin === true) {
+      logAudit(req.user.id, 'ROOT_ADMIN_DELETE_BLOCKED', 'users', targetId, 'Blocked attempt to delete Root Admin')
+      return res.status(403).json({ error: 'System-protected Root Admin cannot be deleted.' })
+    }
+    await pgQuery('DELETE FROM sub_admin_permissions WHERE user_id = $1', [targetId]).catch(() => {})
+    await pgQuery('DELETE FROM sub_admin_sections WHERE user_id = $1', [targetId]).catch(() => {})
+    await pgQuery('DELETE FROM account_invitations WHERE user_id = $1 AND used_at IS NULL', [targetId]).catch(() => {})
+    if (target.role_name === 'Admin') {
+      await pgQuery(
+        "UPDATE users SET is_active = FALSE, account_status = 'Archived', token_version = COALESCE(token_version, 1) + 1 WHERE id = $1",
+        [targetId]
+      )
+      logAudit(req.user.id, 'SUB_ADMIN_ARCHIVED', 'users', targetId, `Access revoked & archived (${target.email})`)
+      return res.json({ ok: true, archived: true })
+    }
+    await pgQuery('DELETE FROM users WHERE id = $1', [targetId])
+    logAudit(req.user.id, 'USER_DELETE', 'users', targetId, target.email)
+    return res.json({ ok: true, archived: false })
+  }
 
   if (isRootAdminUser(targetId)) {
     logAudit(req.user.id, 'ROOT_ADMIN_DELETE_BLOCKED', 'users', targetId, 'Blocked attempt to delete Root Admin')
@@ -633,10 +711,48 @@ router.delete('/users/:id', (req, res) => {
 })
 
 // View Sub Admin activities (audit log filtered to Sub Admins by default, or specific user_id)
-router.get('/activities', (req, res) => {
+router.get('/activities', async (req, res) => {
   const userId = req.query.user_id ? Number(req.query.user_id) : null
   const scope = req.query.scope === 'all' ? 'all' : 'sub_admins'
   const limit = Math.min(Math.max(Number(req.query.limit) || 100, 1), 300)
+
+  if (isPgConfigured()) {
+    let rows
+    if (userId && Number.isInteger(userId)) {
+      rows = await pgAll(
+        `SELECT a.id, a.user_id, a.action, a.entity_type, a.entity_id, a.details, a.created_at,
+                u.full_name, u.email, r.name AS role_name, u.is_root_admin
+         FROM audit_logs a
+         LEFT JOIN users u ON u.id = a.user_id
+         LEFT JOIN roles r ON r.id = u.role_id
+         WHERE a.user_id = $1
+         ORDER BY a.id DESC LIMIT $2`,
+        [userId, limit]
+      )
+    } else if (scope === 'all') {
+      rows = await pgAll(
+        `SELECT a.id, a.user_id, a.action, a.entity_type, a.entity_id, a.details, a.created_at,
+                u.full_name, u.email, r.name AS role_name, u.is_root_admin
+         FROM audit_logs a
+         LEFT JOIN users u ON u.id = a.user_id
+         LEFT JOIN roles r ON r.id = u.role_id
+         ORDER BY a.id DESC LIMIT $1`,
+        [limit]
+      )
+    } else {
+      rows = await pgAll(
+        `SELECT a.id, a.user_id, a.action, a.entity_type, a.entity_id, a.details, a.created_at,
+                u.full_name, u.email, r.name AS role_name, u.is_root_admin
+         FROM audit_logs a
+         JOIN users u ON u.id = a.user_id
+         JOIN roles r ON r.id = u.role_id
+         WHERE r.name = 'Admin' AND COALESCE(u.is_root_admin, FALSE) = FALSE
+         ORDER BY a.id DESC LIMIT $1`,
+        [limit]
+      )
+    }
+    return res.json({ activities: rows })
+  }
 
   let rows
   if (userId && Number.isInteger(userId)) {
@@ -740,8 +856,10 @@ router.get('/monitoring', (req, res) => {
 })
 
 // System-wide settings (complete Root Admin control)
-router.get('/settings', (_req, res) => {
-  const rows = db.prepare('SELECT key, value, updated_by, updated_at FROM system_settings ORDER BY key').all()
+router.get('/settings', async (_req, res) => {
+  const rows = isPgConfigured()
+    ? await pgAll('SELECT key, value, updated_by, updated_at FROM system_settings ORDER BY key')
+    : db.prepare('SELECT key, value, updated_by, updated_at FROM system_settings ORDER BY key').all()
   const settings = {}
   for (const r of rows) settings[r.key] = r.value
   return res.json({ settings, rows })
@@ -1094,7 +1212,7 @@ router.get('/dashboard', async (_req, res) => {
   })
 })
 
-router.put('/settings', (req, res) => {
+router.put('/settings', async (req, res) => {
   const allowedKeys = new Set([
     'school_name',
     'allow_sub_admin_exports',
@@ -1108,6 +1226,30 @@ router.put('/settings', (req, res) => {
     'password_require_symbol',
   ])
   const input = req.body?.settings && typeof req.body.settings === 'object' ? req.body.settings : req.body || {}
+  const changed = []
+  if (isPgConfigured()) {
+    for (const [k, v] of Object.entries(input)) {
+      if (!allowedKeys.has(k)) continue
+      const strVal = String(v).slice(0, 200)
+      await pgQuery(
+        `INSERT INTO system_settings (key, value, updated_by, updated_at)
+         VALUES ($1, $2, $3, NOW()::TEXT)
+         ON CONFLICT (key) DO UPDATE SET
+           value = EXCLUDED.value,
+           updated_by = EXCLUDED.updated_by,
+           updated_at = NOW()::TEXT`,
+        [k, strVal, Number(req.user.id)]
+      )
+      changed.push(`${k}=${strVal}`)
+    }
+    if (changed.length > 0) {
+      logAudit(req.user.id, 'SYSTEM_SETTINGS_UPDATED', 'system_settings', null, changed.join(', '))
+    }
+    const rows = await pgAll('SELECT key, value, updated_by, updated_at FROM system_settings ORDER BY key')
+    const settings = {}
+    for (const r of rows) settings[r.key] = r.value
+    return res.json({ ok: true, settings, rows })
+  }
   const upsert = db.prepare(`
     INSERT INTO system_settings (key, value, updated_by, updated_at)
     VALUES (?, ?, ?, datetime('now'))
@@ -1116,7 +1258,6 @@ router.put('/settings', (req, res) => {
       updated_by = excluded.updated_by,
       updated_at = datetime('now')
   `)
-  const changed = []
   for (const [k, v] of Object.entries(input)) {
     if (!allowedKeys.has(k)) continue
     const strVal = String(v).slice(0, 200)
