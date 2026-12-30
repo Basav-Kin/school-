@@ -90,6 +90,7 @@ try {
 
   let totalInserted = 0
   let totalSkipped = 0
+  let totalFailed = 0
 
   for (const { name, rows } of tableData) {
     const sqliteCols = Object.keys(rows[0])
@@ -104,6 +105,7 @@ try {
 
     let inserted = 0
     let skipped = 0
+    let failed = 0
     for (const row of rows) {
       const vals = cols.map((c) => {
         const v = row[c]
@@ -122,9 +124,8 @@ try {
         if (res.rowCount > 0) inserted++
         else skipped++
       } catch (err) {
-        // Keep migrating remaining rows and report compact error
-        skipped++
-        if (skipped <= 2) console.warn(`    [warn] ${name}: ${err.message}`)
+        failed++
+        if (failed <= 2) console.warn(`    [error] ${name}: ${err.message}`)
       }
     }
 
@@ -143,10 +144,15 @@ try {
 
     totalInserted += inserted
     totalSkipped += skipped
-    console.log(`  ${name}: inserted=${inserted}, skipped=${skipped}`)
+    totalFailed += failed
+    console.log(`  ${name}: inserted=${inserted}, skipped=${skipped}, failed=${failed}`)
   }
 
-  console.log(`\nMigration complete: inserted=${totalInserted}, skipped=${totalSkipped}`)
+  console.log(`\nMigration summary: inserted=${totalInserted}, skipped=${totalSkipped}, failed=${totalFailed}`)
+  if (totalFailed > 0) {
+    console.error(`Migration finished with ${totalFailed} failed row(s). Review errors above before cutover.`)
+    process.exitCode = 1
+  }
 } finally {
   client.release()
   await pool.end()

@@ -6,11 +6,28 @@ import { hashPassword } from './auth.js'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const dataDir = path.resolve(__dirname, '../data')
-fs.mkdirSync(dataDir, { recursive: true })
 
-export const db = new DatabaseSync(path.join(dataDir, 'school_erp.sqlite'))
-db.exec('PRAGMA foreign_keys = ON;')
-db.exec('PRAGMA journal_mode = WAL;')
+let _sqliteDb = null
+function getSqliteDb() {
+  if (_sqliteDb) return _sqliteDb
+  fs.mkdirSync(dataDir, { recursive: true })
+  _sqliteDb = new DatabaseSync(path.join(dataDir, 'school_erp.sqlite'))
+  _sqliteDb.exec('PRAGMA foreign_keys = ON;')
+  _sqliteDb.exec('PRAGMA journal_mode = WAL;')
+  return _sqliteDb
+}
+
+// Lazy proxy: merely importing db.js will NOT create or open a SQLite file in Postgres mode
+export const db = new Proxy(
+  {},
+  {
+    get(_target, prop) {
+      const instance = getSqliteDb()
+      const value = instance[prop]
+      return typeof value === 'function' ? value.bind(instance) : value
+    },
+  }
+)
 
 export function initDb() {
   db.exec(`

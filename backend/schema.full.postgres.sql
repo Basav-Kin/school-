@@ -662,7 +662,7 @@ CREATE TABLE IF NOT EXISTS "revision_queue" (
 
 CREATE TABLE IF NOT EXISTS "roles" (
   "id" BIGSERIAL PRIMARY KEY,
-  "name" TEXT NOT NULL
+  "name" TEXT UNIQUE NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS "rooms" (
@@ -1353,16 +1353,16 @@ CREATE TABLE IF NOT EXISTS "user_sessions" (
 
 CREATE TABLE IF NOT EXISTS "users" (
   "id" BIGSERIAL PRIMARY KEY,
-  "email" TEXT NOT NULL,
+  "email" TEXT UNIQUE NOT NULL,
   "full_name" TEXT NOT NULL,
   "role_id" INTEGER NOT NULL,
   "password_hash" TEXT NOT NULL,
   "phone" TEXT,
-  "is_active" INTEGER NOT NULL DEFAULT 1,
+  "is_active" BOOLEAN NOT NULL DEFAULT TRUE,
   "created_at" TEXT DEFAULT (NOW()::TEXT),
-  "is_root_admin" INTEGER NOT NULL DEFAULT 0,
+  "is_root_admin" BOOLEAN NOT NULL DEFAULT FALSE,
   "token_version" INTEGER NOT NULL DEFAULT 1,
-  "username" TEXT,
+  "username" TEXT UNIQUE,
   "department" TEXT DEFAULT '',
   "designation" TEXT DEFAULT '',
   "employee_id" TEXT DEFAULT '',

@@ -52,6 +52,12 @@ router.get('/meta', async (_req, res) => {
         rooms,
         academic_years,
         attendance_statuses,
+        stages,
+        exam_types,
+        exams,
+        fee_categories,
+        grade_scales,
+        settings,
       ] = await Promise.all([
         pgAll('SELECT id, std_number, label FROM standards ORDER BY std_number'),
         pgAll('SELECT d.id, d.standard_id, d.name, st.std_number, st.label AS standard_label FROM divisions d JOIN standards st ON st.id = d.standard_id ORDER BY st.std_number, d.name'),
@@ -62,10 +68,16 @@ router.get('/meta', async (_req, res) => {
         pgAll('SELECT id, name, capacity FROM rooms ORDER BY name'),
         pgAll('SELECT id, name, start_date, end_date, is_active FROM academic_years ORDER BY is_active DESC, name DESC'),
         pgAll('SELECT id, name FROM attendance_statuses ORDER BY id'),
+        pgAll('SELECT * FROM education_stages ORDER BY min_std').catch(() => []),
+        pgAll('SELECT * FROM exam_types ORDER BY id').catch(() => []),
+        pgAll('SELECT e.*, et.name AS exam_type_name FROM exams e LEFT JOIN exam_types et ON et.id = e.exam_type_id ORDER BY e.start_date DESC').catch(() => []),
+        pgAll('SELECT * FROM fee_categories ORDER BY name').catch(() => []),
+        pgAll('SELECT * FROM grade_scales ORDER BY min_pct DESC').catch(() => []),
+        pgAll('SELECT * FROM school_settings').catch(() => []),
       ])
       return res.json({
-        source: 'supabase',
-        stages: db.prepare('SELECT * FROM education_stages ORDER BY min_std').all(),
+        source: 'postgres',
+        stages,
         standards,
         divisions,
         mediums,
@@ -75,11 +87,11 @@ router.get('/meta', async (_req, res) => {
         rooms,
         academic_years,
         attendance_statuses,
-        exam_types: db.prepare('SELECT * FROM exam_types ORDER BY id').all(),
-        exams: db.prepare('SELECT e.*, et.name AS exam_type_name FROM exams e JOIN exam_types et ON et.id = e.exam_type_id ORDER BY e.start_date DESC').all(),
-        fee_categories: db.prepare('SELECT * FROM fee_categories ORDER BY name').all(),
-        grade_scales: db.prepare('SELECT * FROM grade_scales ORDER BY min_pct DESC').all(),
-        settings: db.prepare('SELECT * FROM school_settings').all(),
+        exam_types,
+        exams,
+        fee_categories,
+        grade_scales,
+        settings,
       })
     } catch (err) {
       console.warn('[PG /erp/meta fallback]', err.message)
@@ -110,19 +122,19 @@ router.get('/dashboard', async (req, res) => {
   if (role === 'Admin') {
     if (isPgConfigured()) {
       try {
-        const [stuRow, tchRow, feeRow] = await Promise.all([
+        const [stuRow, tchRow, feeRow, approvalRow] = await Promise.all([
           pgGet("SELECT COUNT(*)::int AS c FROM students WHERE status = 'Active'"),
           pgGet("SELECT COUNT(*)::int AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher'"),
           pgGet("SELECT COALESCE(SUM(amount - concession), 0)::numeric AS t FROM fee_invoices WHERE status != 'Paid'").catch(() => ({ t: 0 })),
+          pgGet('SELECT COUNT(*)::int AS c FROM learning_items WHERE is_approved = 0').catch(() => ({ c: 0 })),
         ])
-        const pendingApproval = db.prepare('SELECT COUNT(*) AS c FROM learning_items WHERE is_approved = 0').get().c
         return res.json({
-          source: 'supabase',
+          source: 'postgres',
           stats: [
             { label: 'Active Students', value: stuRow?.c ?? 0 },
             { label: 'Teachers', value: tchRow?.c ?? 0 },
             { label: 'Pending Fees', value: `₹${Number(feeRow?.t || 0).toLocaleString('en-IN')}` },
-            { label: 'Pending Content Approvals', value: pendingApproval },
+            { label: 'Pending Content Approvals', value: approvalRow?.c ?? 0 },
           ],
         })
       } catch (err) {
