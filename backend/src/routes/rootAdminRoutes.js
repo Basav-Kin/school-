@@ -1446,7 +1446,9 @@ router.get('/dashboard', async (_req, res) => {
       return res.json(await getRootAdminDashboardPg(today))
     } catch (err) {
       console.warn('[PG /root-admin/dashboard]', err.message)
-      return res.status(500).json({ error: 'Could not load Root Admin dashboard.' })
+      const response = { error: 'Could not load Root Admin dashboard.' }
+      if (_req.query.diagnostics === '1') response.details = err.message
+      return res.status(500).json(response)
     }
   }
 
