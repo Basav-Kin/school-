@@ -99,6 +99,30 @@ export async function ensurePgBootstrap() {
       ON CONFLICT (name) DO NOTHING
     `)
     await pgQuery(`
+      CREATE TABLE IF NOT EXISTS user_sessions (
+        id BIGSERIAL PRIMARY KEY,
+        user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        jti TEXT NOT NULL,
+        device_label TEXT NOT NULL DEFAULT 'Web Browser',
+        user_agent TEXT NOT NULL DEFAULT '',
+        ip_address TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL DEFAULT (NOW()::TEXT),
+        last_seen_at TEXT NOT NULL DEFAULT (NOW()::TEXT),
+        revoked_at TEXT,
+        session_mode TEXT NOT NULL DEFAULT 'parent',
+        locked_child_id INTEGER
+      )
+    `)
+    await pgQuery(`
+      ALTER TABLE user_sessions
+      ADD COLUMN IF NOT EXISTS session_mode TEXT NOT NULL DEFAULT 'parent'
+    `)
+    await pgQuery(`
+      ALTER TABLE user_sessions
+      ADD COLUMN IF NOT EXISTS locked_child_id INTEGER
+    `)
+    await pgQuery('CREATE UNIQUE INDEX IF NOT EXISTS idx_user_sessions_jti ON user_sessions(jti)')
+    await pgQuery(`
       ALTER TABLE IF EXISTS topper_records
       ADD COLUMN IF NOT EXISTS show_in_public_banner INTEGER NOT NULL DEFAULT 1
     `)

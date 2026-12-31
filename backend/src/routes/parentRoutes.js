@@ -197,7 +197,13 @@ router.post('/mode/child', requireRole('Parent'), pinLimiter, async (req, res) =
   }
 
   if (isPgConfigured()) {
-    await pgQuery("UPDATE user_sessions SET session_mode = 'child', locked_child_id = $1 WHERE jti = $2 AND user_id = $3", [sid, req.user.jti, Number(req.user.id)]).catch(() => {})
+    const session = await pgQuery(
+      "UPDATE user_sessions SET session_mode = 'child', locked_child_id = $1 WHERE jti = $2 AND user_id = $3",
+      [sid, req.user.jti, Number(req.user.id)]
+    )
+    if (session.rowCount !== 1) {
+      return res.status(401).json({ error: 'Active session not found. Please sign in again.' })
+    }
   } else {
     db.prepare("UPDATE user_sessions SET session_mode = 'child', locked_child_id = ? WHERE jti = ? AND user_id = ?").run(sid, req.user.jti, req.user.id)
   }
@@ -236,7 +242,13 @@ router.post('/mode/parent', requireRole('Parent'), pinLimiter, async (req, res) 
 
   if (req.user.jti) {
     if (isPgConfigured()) {
-      await pgQuery("UPDATE user_sessions SET session_mode = 'parent', locked_child_id = NULL WHERE jti = $1 AND user_id = $2", [req.user.jti, Number(req.user.id)]).catch(() => {})
+      const session = await pgQuery(
+        "UPDATE user_sessions SET session_mode = 'parent', locked_child_id = NULL WHERE jti = $1 AND user_id = $2",
+        [req.user.jti, Number(req.user.id)]
+      )
+      if (session.rowCount !== 1) {
+        return res.status(401).json({ error: 'Active session not found. Please sign in again.' })
+      }
     } else {
       db.prepare("UPDATE user_sessions SET session_mode = 'parent', locked_child_id = NULL WHERE jti = ? AND user_id = ?").run(req.user.jti, req.user.id)
     }

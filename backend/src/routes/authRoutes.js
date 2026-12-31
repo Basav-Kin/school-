@@ -244,7 +244,7 @@ router.post('/login', async (req, res) => {
         })
       }
       const { token, jti, ttl } = signSessionToken(raw)
-      recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+      await recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
       setSessionCookie(res, token, ttl)
       logAudit(raw.id, 'LOGIN_OK_PG', 'auth', raw.id, `role=${raw.role_name}`)
       const user = await getUserWithContextPg(raw.id)
@@ -316,7 +316,7 @@ router.post('/login', async (req, res) => {
   }
 
   const { token, jti, ttl } = signSessionToken(raw)
-  recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+  await recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
   setSessionCookie(res, token, ttl)
   logAudit(raw.id, 'LOGIN_OK', 'auth', raw.id, `role=${raw.role_name} device=${parseDeviceLabel(req.headers['user-agent'])}`)
   return res.json({ user: getUserWithContext(raw.id, jti) })
@@ -379,7 +379,7 @@ router.post('/login/verify-2fa', async (req, res) => {
     )
     if (!raw) return res.status(401).json({ error: 'Account disabled.' })
     const { token, jti, ttl } = signSessionToken(raw)
-    recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+    await recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
     setSessionCookie(res, token, ttl)
     logAudit(raw.id, 'LOGIN_OK_PG', 'auth', raw.id, `role=${raw.role_name} 2fa=${method}`)
     const user = await getUserWithContextPg(raw.id)
@@ -412,7 +412,7 @@ router.post('/login/verify-2fa', async (req, res) => {
   if (!raw) return res.status(401).json({ error: 'Account disabled.' })
 
   const { token, jti, ttl } = signSessionToken(raw)
-  recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+  await recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
   setSessionCookie(res, token, ttl)
   logAudit(raw.id, 'LOGIN_OK', 'auth', raw.id, `role=${raw.role_name} 2fa=${method}`)
   return res.json({ user: getUserWithContext(raw.id, jti) })
@@ -499,7 +499,7 @@ router.post('/register', async (req, res) => {
       )
       const raw = await pgGet('SELECT u.*, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = $1', [ins.rows[0].id])
       const { token, jti, ttl } = signSessionToken(raw)
-      recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+      await recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
       setSessionCookie(res, token, ttl)
       logAudit(raw.id, 'REGISTER_PARENT_PG', 'users', raw.id, email)
       const user = await getUserWithContextPg(raw.id)
@@ -521,7 +521,7 @@ router.post('/register', async (req, res) => {
     .prepare('SELECT u.*, r.name AS role_name FROM users u JOIN roles r ON r.id = u.role_id WHERE u.id = ?')
     .get(r.lastInsertRowid)
   const { token, jti, ttl } = signSessionToken(raw)
-  recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
+  await recordUserSession(raw.id, jti, req, parseDeviceLabel(req.headers['user-agent']))
   setSessionCookie(res, token, ttl)
   logAudit(raw.id, 'REGISTER_PARENT', 'users', raw.id, email)
   return res.status(201).json({ user: getUserWithContext(raw.id, jti) })

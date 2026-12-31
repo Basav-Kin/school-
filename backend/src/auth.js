@@ -87,23 +87,21 @@ export function signSessionToken(user) {
   return { token, jti, ttl }
 }
 
-export function recordUserSession(userId, jti, req, deviceLabel = 'Web Browser') {
+export async function recordUserSession(userId, jti, req, deviceLabel = 'Web Browser') {
   const ua = String(req?.headers?.['user-agent'] || '').slice(0, 240)
   const ip = String(req?.ip || req?.socket?.remoteAddress || '').slice(0, 64)
   if (isPgConfigured()) {
-    pgQuery(
+    await pgQuery(
       `INSERT INTO user_sessions (user_id, jti, device_label, user_agent, ip_address)
-       VALUES ($1, $2, $3, $4, $5) ON CONFLICT (jti) DO NOTHING`,
+       VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING`,
       [Number(userId), jti, String(deviceLabel).slice(0, 80), ua, ip]
-    ).catch(() => {})
+    )
     return
   }
-  try {
-    db.prepare(`
-      INSERT INTO user_sessions (user_id, jti, device_label, user_agent, ip_address)
-      VALUES (?, ?, ?, ?, ?)
-    `).run(Number(userId), jti, String(deviceLabel).slice(0, 80), ua, ip)
-  } catch {}
+  db.prepare(`
+    INSERT INTO user_sessions (user_id, jti, device_label, user_agent, ip_address)
+    VALUES (?, ?, ?, ?, ?)
+  `).run(Number(userId), jti, String(deviceLabel).slice(0, 80), ua, ip)
 }
 
 function isHttpsResponse(res) {
@@ -139,12 +137,24 @@ export function clearSessionCookie(res) {
 export async function requireAuth(req, res, next) {
   const token = req.cookies?.[COOKIE_NAME]
   if (!token) return res.status(401).json({ error: 'Authentication required' })
+  let payload
   try {
-    const payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] })
+    payload = jwt.verify(token, JWT_SECRET, { algorithms: ['HS256'] })
+  } catch {
+    clearSessionCookie(res)
+    return res.status(401).json({ error: 'Invalid or expired session' })
+  }
+  if (!payload.jti) {
+    clearSessionCookie(res)
+    return res.status(401).json({ error: 'Session could not be verified. Please sign in again.' })
+  }
 
+  try {
     if (isPgConfigured()) {
       const row = await pgGet(
-        'SELECT is_active, token_version, is_root_admin FROM users WHERE id = $1',
+        `SELECT u.is_active, u.token_version, u.is_root_admin, r.name AS role_name
+         FROM users u JOIN roles r ON r.id = u.role_id
+         WHERE u.id = $1`,
         [Number(payload.sub)]
       )
       const isActive = row && (row.is_active === true || row.is_active === 1)
@@ -152,45 +162,66 @@ export async function requireAuth(req, res, next) {
         clearSessionCookie(res)
         return res.status(401).json({ error: 'Session revoked or account disabled' })
       }
-      if (payload.jti) {
-        const sess = await pgGet(
-          'SELECT id, revoked_at FROM user_sessions WHERE jti = $1',
-          [payload.jti]
-        )
-        if (sess && sess.revoked_at) {
-          clearSessionCookie(res)
-          return res.status(401).json({ error: 'This device session was revoked' })
-        }
-        if (sess) {
-          pgQuery('UPDATE user_sessions SET last_seen_at = NOW() WHERE id = $1', [sess.id]).catch(() => {})
-        }
+      const sess = await pgGet(
+        'SELECT id, revoked_at, session_mode, locked_child_id FROM user_sessions WHERE jti = $1 AND user_id = $2',
+        [payload.jti, Number(payload.sub)]
+      )
+      if (sess?.revoked_at) {
+        clearSessionCookie(res)
+        return res.status(401).json({ error: 'This device session was revoked' })
       }
+      if (!sess && row.role_name === 'Parent') {
+        clearSessionCookie(res)
+        return res.status(401).json({ error: 'Parent session could not be verified. Please sign in again.' })
+      }
+      const sessionMode = sess ? sess.session_mode : 'parent'
+      const lockedChildId = sessionMode === 'child' ? Number(sess?.locked_child_id) : null
+      if (sess && (!['parent', 'child'].includes(sessionMode) || (sessionMode === 'child' && (!Number.isInteger(lockedChildId) || lockedChildId <= 0)))) {
+        clearSessionCookie(res)
+        return res.status(401).json({ error: 'Session state is invalid. Please sign in again.' })
+      }
+      if (sess) pgQuery('UPDATE user_sessions SET last_seen_at = NOW()::TEXT WHERE id = $1', [sess.id]).catch(() => {})
       req.user = {
         id: Number(payload.sub),
         email: payload.email,
-        role: payload.role,
+        role: row.role_name,
         name: payload.name,
         is_root_admin: row.is_root_admin === true || row.is_root_admin === 1,
         jti: payload.jti || null,
+        session_mode: sessionMode,
+        locked_child_id: lockedChildId,
       }
       return next()
     }
 
-    const row = db.prepare('SELECT is_active, token_version, is_root_admin FROM users WHERE id = ?').get(payload.sub)
+    const row = db.prepare(`
+      SELECT u.is_active, u.token_version, u.is_root_admin, r.name AS role_name
+      FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE u.id = ?
+    `).get(payload.sub)
     if (!row || row.is_active !== 1 || (payload.tv && row.token_version !== payload.tv)) {
       clearSessionCookie(res)
       return res.status(401).json({ error: 'Session revoked or account disabled' })
     }
     if (payload.jti) {
       let sess = null
-      try {
-        sess = db.prepare('SELECT id, revoked_at, session_mode, locked_child_id FROM user_sessions WHERE jti = ?').get(payload.jti)
-      } catch {
-        sess = db.prepare('SELECT id, revoked_at FROM user_sessions WHERE jti = ?').get(payload.jti)
-      }
+      sess = db.prepare(`
+        SELECT id, revoked_at, session_mode, locked_child_id
+        FROM user_sessions WHERE jti = ? AND user_id = ?
+      `).get(payload.jti, payload.sub)
       if (sess && sess.revoked_at) {
         clearSessionCookie(res)
         return res.status(401).json({ error: 'This device session was revoked' })
+      }
+      if (!sess && row.role_name === 'Parent') {
+        clearSessionCookie(res)
+        return res.status(401).json({ error: 'Parent session could not be verified. Please sign in again.' })
+      }
+      const sessionMode = sess ? sess.session_mode : 'parent'
+      const lockedChildId = sessionMode === 'child' ? Number(sess?.locked_child_id) : null
+      if (sess && (!['parent', 'child'].includes(sessionMode) || (sessionMode === 'child' && (!Number.isInteger(lockedChildId) || lockedChildId <= 0)))) {
+        clearSessionCookie(res)
+        return res.status(401).json({ error: 'Session state is invalid. Please sign in again.' })
       }
       if (sess) {
         db.prepare("UPDATE user_sessions SET last_seen_at = datetime('now') WHERE id = ?").run(sess.id)
@@ -198,29 +229,28 @@ export async function requireAuth(req, res, next) {
       req.user = {
         id: payload.sub,
         email: payload.email,
-        role: payload.role,
+        role: row.role_name,
         name: payload.name,
         is_root_admin: row.is_root_admin === 1,
         jti: payload.jti || null,
-        session_mode: sess?.session_mode === 'child' ? 'child' : 'parent',
-        locked_child_id: sess?.session_mode === 'child' && sess?.locked_child_id ? Number(sess.locked_child_id) : null,
+        session_mode: sessionMode,
+        locked_child_id: lockedChildId,
       }
       return next()
     }
     req.user = {
       id: payload.sub,
       email: payload.email,
-      role: payload.role,
+      role: row.role_name,
       name: payload.name,
       is_root_admin: row.is_root_admin === 1,
       jti: payload.jti || null,
       session_mode: 'parent',
       locked_child_id: null,
     }
-    next()
-  } catch {
-    clearSessionCookie(res)
-    return res.status(401).json({ error: 'Invalid or expired session' })
+    return next()
+  } catch (err) {
+    return next(err)
   }
 }
 
