@@ -4,7 +4,9 @@ import { db } from '../db.js'
 import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
 import {
   canAccessStudent,
+  canAccessStudentPg,
   getTeacherDivisionIds,
+  getTeacherDivisionIdsPg,
   hashPassword,
   logAudit,
   requireAuth,
@@ -82,32 +84,46 @@ function generateRegNo() {
 const router = Router()
 router.use(requireAuth)
 
+function asyncHandler(handler) {
+  return (req, res, next) => {
+    Promise.resolve(handler(req, res, next)).catch(next)
+  }
+}
+
+function requireStudentReadAccess(req, res, next) {
+  if (req.user?.role === 'Teacher') return next()
+  return requireModulePermission('Students', 'view')(req, res, next)
+}
+
+function requireStudentProfileReadAccess(req, res, next) {
+  if (req.user?.role === 'Parent' || req.user?.role === 'Teacher') return next()
+  return requireStudentReadAccess(req, res, next)
+}
+
 // Metadata for dropdowns
-router.get('/meta', async (_req, res) => {
+router.get('/meta', requireRole('Admin', 'Teacher'), requireStudentReadAccess, asyncHandler(async (req, res) => {
   if (isPgConfigured()) {
-    try {
-      const [academic_years, standards, divisions, mediums, streams, languages, parents] = await Promise.all([
-        pgAll('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC'),
-        pgAll('SELECT id, std_number, label FROM standards ORDER BY std_number'),
-        pgAll(`
-          SELECT d.id, d.standard_id, d.name, st.std_number, st.label || '-' || d.name AS class_label
-          FROM divisions d JOIN standards st ON st.id = d.standard_id
-          ORDER BY st.std_number, d.name
-        `),
-        pgAll('SELECT id, name FROM mediums ORDER BY id'),
-        pgAll('SELECT id, name FROM streams ORDER BY id'),
-        pgAll('SELECT id, name FROM languages ORDER BY id'),
-        pgAll(`
+    const [academic_years, standards, divisions, mediums, streams, languages, parentRows] = await Promise.all([
+      pgAll('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC'),
+      pgAll('SELECT id, std_number, label FROM standards ORDER BY std_number'),
+      pgAll(`
+        SELECT d.id, d.standard_id, d.name, st.std_number, st.label || '-' || d.name AS class_label
+        FROM divisions d JOIN standards st ON st.id = d.standard_id
+        ORDER BY st.std_number, d.name
+      `),
+      pgAll('SELECT id, name FROM mediums ORDER BY id'),
+      pgAll('SELECT id, name FROM streams ORDER BY id'),
+      pgAll('SELECT id, name FROM languages ORDER BY id'),
+      req.user.role === 'Admin'
+        ? pgAll(`
           SELECT u.id, u.full_name, u.email, u.phone
           FROM users u JOIN roles r ON r.id = u.role_id
           WHERE r.name = 'Parent' AND u.is_active = TRUE
           ORDER BY u.full_name
-        `),
-      ])
-      return res.json({ data_source: 'supabase', academic_years, standards, divisions, mediums, streams, languages, parents })
-    } catch (err) {
-      console.warn('[PG /student-mgmt/meta fallback]', err.message)
-    }
+        `)
+        : Promise.resolve([]),
+    ])
+    return res.json({ data_source: 'supabase', academic_years, standards, divisions, mediums, streams, languages, parents: parentRows })
   }
   const academic_years = db.prepare('SELECT id, name, is_active FROM academic_years ORDER BY start_date DESC').all()
   const standards = db.prepare('SELECT id, std_number, label FROM standards ORDER BY std_number').all()
@@ -119,21 +135,214 @@ router.get('/meta', async (_req, res) => {
   const mediums = db.prepare('SELECT id, name FROM mediums ORDER BY id').all()
   const streams = db.prepare('SELECT id, name FROM streams ORDER BY id').all()
   const languages = db.prepare('SELECT id, name FROM languages ORDER BY id').all()
-  const parents = db.prepare(`
+  const parents = req.user.role === 'Admin' ? db.prepare(`
     SELECT u.id, u.full_name, u.email, u.phone
     FROM users u JOIN roles r ON r.id = u.role_id
     WHERE r.name = 'Parent' AND u.is_active = 1
     ORDER BY u.full_name
-  `).all()
+  `).all() : []
   return res.json({ academic_years, standards, divisions, mediums, streams, languages, parents })
-})
+}))
 
 // Full 360° Student Profile (strictly scoped: Admin/Teacher OR student's own Parent ONLY!)
-router.get('/students/:id/profile', (req, res) => {
+router.get('/students/:id/profile', requireStudentProfileReadAccess, asyncHandler(async (req, res) => {
   const sid = Number(req.params.id)
-  if (!Number.isInteger(sid)) return res.status(400).json({ error: 'Invalid student id.' })
-  if (!canAccessStudent(req.user, sid)) {
+  if (!Number.isInteger(sid) || sid <= 0) return res.status(400).json({ error: 'Invalid student id.' })
+  const hasAccess = isPgConfigured()
+    ? await canAccessStudentPg(req.user, sid)
+    : canAccessStudent(req.user, sid)
+  if (!hasAccess) {
     return res.status(403).json({ error: 'Forbidden: you can only view your own linked child.' })
+  }
+
+  if (isPgConfigured()) {
+    const [
+      student,
+      parents,
+      siblings,
+      academic_history,
+      attendance_summary,
+      exam_results,
+      fee_records,
+      homework_submissions,
+      documents,
+      certificates,
+      abacus,
+      vedic,
+      brainGym,
+      quizzes,
+      writing,
+      aiTeacher,
+      remarks,
+      promotions_log,
+    ] = await Promise.all([
+      pgGet(`
+        SELECT s.*,
+               m.name AS medium_name,
+               l.name AS language_name,
+               str.name AS stream_name,
+               se.id AS enrollment_id, se.roll_no, se.academic_year_id, se.division_id,
+               ay.name AS academic_year_name,
+               st.std_number, st.label AS standard_label,
+               d.name AS division_name,
+               st.label || '-' || d.name AS class_label
+        FROM students s
+        LEFT JOIN mediums m ON m.id = s.medium_id
+        LEFT JOIN languages l ON l.id = s.preferred_language_id
+        LEFT JOIN streams str ON str.id = s.stream_id
+        LEFT JOIN LATERAL (
+          SELECT id, roll_no, academic_year_id, division_id
+          FROM student_enrollments
+          WHERE student_id = s.id AND status = 'Active'
+          ORDER BY id DESC LIMIT 1
+        ) se ON TRUE
+        LEFT JOIN academic_years ay ON ay.id = se.academic_year_id
+        LEFT JOIN divisions d ON d.id = se.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        WHERE s.id = $1
+      `, [sid]),
+      pgAll(`
+        SELECT u.id, u.full_name, u.email, u.phone, ps.relationship
+        FROM parent_students ps JOIN users u ON u.id = ps.parent_user_id
+        WHERE ps.student_id = $1
+      `, [sid]),
+      pgAll(`
+        SELECT DISTINCT ON (s.id) s.id, s.full_name, s.reg_no,
+               st.label || '-' || d.name AS class_label
+        FROM parent_students ps
+        JOIN students s ON s.id = ps.student_id
+        LEFT JOIN LATERAL (
+          SELECT division_id FROM student_enrollments
+          WHERE student_id = s.id AND status = 'Active'
+          ORDER BY id DESC LIMIT 1
+        ) se ON TRUE
+        LEFT JOIN divisions d ON d.id = se.division_id
+        LEFT JOIN standards st ON st.id = d.standard_id
+        WHERE ps.parent_user_id IN (
+          SELECT parent_user_id FROM parent_students WHERE student_id = $1
+        ) AND s.id != $1
+        ORDER BY s.id, s.full_name
+      `, [sid]),
+      pgAll(`
+        SELECT se.id, ay.name AS academic_year, st.label || '-' || d.name AS class_label,
+               se.roll_no, se.status
+        FROM student_enrollments se
+        JOIN academic_years ay ON ay.id = se.academic_year_id
+        JOIN divisions d ON d.id = se.division_id
+        JOIN standards st ON st.id = d.standard_id
+        WHERE se.student_id = $1
+        ORDER BY ay.start_date DESC, se.id DESC
+      `, [sid]),
+      pgGet(`
+        SELECT COUNT(a.id)::int AS total_records,
+               COUNT(a.id) FILTER (WHERE ast.name = 'Present')::int AS present_days,
+               COUNT(a.id) FILTER (WHERE ast.name = 'Absent')::int AS absent_days,
+               COUNT(a.id) FILTER (WHERE ast.name = 'Late')::int AS late_days,
+               COUNT(a.id) FILTER (WHERE ast.name = 'Half-day')::int AS half_days,
+               COUNT(a.id) FILTER (WHERE ast.name = 'Approved Leave')::int AS leave_days
+        FROM attendance a JOIN attendance_statuses ast ON ast.id = a.status_id
+        WHERE a.student_id = $1
+      `, [sid]),
+      pgAll(`
+        SELECT e.name AS exam_name, sub.name AS subject_name,
+               em.marks_obtained, em.max_marks, em.min_pass_marks
+        FROM exam_marks em
+        JOIN exams e ON e.id = em.exam_id
+        JOIN subjects sub ON sub.id = em.subject_id
+        WHERE em.student_id = $1
+        ORDER BY em.id DESC
+      `, [sid]),
+      req.user.role === 'Teacher'
+        ? Promise.resolve([])
+        : pgAll(`
+          SELECT fi.id, fi.title, fc.name AS category, fi.amount, fi.concession,
+                 fi.due_date, fi.status, fi.receipt_no, fi.paid_at
+          FROM fee_invoices fi
+          LEFT JOIN fee_categories fc ON fc.id = fi.fee_category_id
+          WHERE fi.student_id = $1
+          ORDER BY fi.id DESC
+        `, [sid]),
+      pgAll(`
+        SELECT hs.id, h.title, h.due_date, hs.status, hs.teacher_feedback, hs.submitted_at
+        FROM homework_submissions hs JOIN homework h ON h.id = hs.homework_id
+        WHERE hs.student_id = $1
+        ORDER BY hs.id DESC LIMIT 20
+      `, [sid]),
+      pgAll(`
+        SELECT sd.*, u.full_name AS verified_by_name
+        FROM student_documents sd
+        LEFT JOIN users u ON u.id = sd.verified_by
+        WHERE sd.student_id = $1
+        ORDER BY sd.id DESC
+      `, [sid]),
+      pgAll('SELECT id, cert_type, cert_no, issued_at FROM certificates WHERE student_id = $1 ORDER BY id DESC', [sid]),
+      pgGet(`
+        SELECT COUNT(*)::int AS attempts, COALESCE(SUM(correct_answers), 0)::int AS correct,
+               COALESCE(SUM(questions_attempted), 0)::int AS total
+        FROM abacus_attempts WHERE student_id = $1
+      `, [sid]),
+      pgGet(`
+        SELECT COUNT(*)::int AS methods, COALESCE(SUM(correct), 0)::int AS correct,
+               COALESCE(SUM(attempted), 0)::int AS total
+        FROM vedic_progress WHERE student_id = $1
+      `, [sid]),
+      pgGet(`
+        SELECT COUNT(*)::int AS sessions, COALESCE(AVG(score), 0)::float8 AS avg_score
+        FROM brain_gym_scores WHERE student_id = $1
+      `, [sid]),
+      pgGet(`
+        SELECT COUNT(*)::int AS attempts, COALESCE(SUM(score), 0)::int AS score,
+               COALESCE(SUM(max_score), 0)::int AS max_score
+        FROM quiz_attempts WHERE student_id = $1
+      `, [sid]),
+      pgGet(`
+        SELECT COUNT(*)::int AS submissions, COALESCE(SUM(word_count), 0)::int AS words
+        FROM writing_submissions WHERE student_id = $1
+      `, [sid]),
+      pgGet('SELECT COUNT(*)::int AS sessions FROM ai_teacher_history WHERE student_id = $1', [sid]),
+      pgAll(`
+        SELECT tr.id, tr.remark_date, tr.remark, u.full_name AS teacher_name
+        FROM teacher_remarks tr LEFT JOIN users u ON u.id = tr.teacher_user_id
+        WHERE tr.student_id = $1 ORDER BY tr.id DESC LIMIT 20
+      `, [sid]),
+      pgAll(`
+        SELECT pl.*, fd.name AS from_div, td.name AS to_div, u.full_name AS by_name
+        FROM student_promotions_log pl
+        LEFT JOIN divisions fd ON fd.id = pl.from_division_id
+        LEFT JOIN divisions td ON td.id = pl.to_division_id
+        LEFT JOIN users u ON u.id = pl.performed_by
+        WHERE pl.student_id = $1
+        ORDER BY pl.id DESC LIMIT 30
+      `, [sid]),
+    ])
+    if (!student) return res.status(404).json({ error: 'Student not found.' })
+    const presentDays = Number(attendance_summary.present_days || 0)
+      + Number(attendance_summary.late_days || 0)
+      + Number(attendance_summary.half_days || 0)
+    const countedDays = presentDays + Number(attendance_summary.absent_days || 0)
+    attendance_summary.attendance_pct = countedDays > 0 ? Math.round((presentDays / countedDays) * 100) : 0
+    return res.json({
+      student,
+      parents,
+      siblings,
+      academic_history,
+      attendance_summary,
+      exam_results,
+      fee_records,
+      homework_submissions,
+      documents,
+      certificates,
+      learning_progress: {
+        abacus,
+        vedic,
+        brain_gym: brainGym,
+        quizzes,
+        writing,
+        ai_teacher: aiTeacher,
+      },
+      remarks,
+      promotions_log,
+    })
   }
 
   const student = db.prepare(`
@@ -281,51 +490,65 @@ router.get('/students/:id/profile', (req, res) => {
     remarks,
     promotions_log,
   })
-})
+}))
 
 router.use(requireRole('Admin', 'Teacher'))
+router.use(requireStudentReadAccess)
 
 // 1. Students Dashboard KPIs (real DB stats)
-router.get('/dashboard', async (_req, res) => {
+router.get('/dashboard', asyncHandler(async (req, res) => {
   if (isPgConfigured()) {
-    try {
-      const [kpiRow, by_standard, by_medium] = await Promise.all([
-        pgGet(`
-          SELECT
-            (SELECT COUNT(*)::int FROM students) AS total_students,
-            (SELECT COUNT(*)::int FROM students WHERE status = 'Active') AS active_students,
-            (SELECT COUNT(*)::int FROM students WHERE status != 'Active') AS inactive_students,
-            (SELECT COUNT(*)::int FROM students WHERE status = 'Transferred') AS transferred_students,
-            (SELECT COUNT(*)::int FROM students WHERE status = 'Graduated') AS graduated_students,
-            (SELECT COUNT(*)::int FROM students WHERE admission_date >= CURRENT_DATE - INTERVAL '30 days') AS newly_admitted,
-            (SELECT COUNT(*)::int FROM students s WHERE s.status = 'Active' AND NOT EXISTS (SELECT 1 FROM student_documents sd WHERE sd.student_id = s.id)) AS incomplete_docs
-        `),
-        pgAll(`
-          SELECT st.label AS name, COUNT(se.student_id)::int AS count
-          FROM standards st
-          LEFT JOIN divisions d ON d.standard_id = st.id
-          LEFT JOIN student_enrollments se ON se.division_id = d.id AND se.status = 'Active'
-          GROUP BY st.id, st.label, st.std_number
-          ORDER BY st.std_number
-        `),
-        pgAll(`
-          SELECT m.name, COUNT(s.id)::int AS count
-          FROM mediums m
-          LEFT JOIN students s ON s.medium_id = m.id AND s.status = 'Active'
-          GROUP BY m.id, m.name
-          ORDER BY m.id
-        `),
-      ])
-      const pending_applications = db.prepare("SELECT COUNT(*) AS c FROM admissions WHERE status = 'Pending'").get()?.c || 0
+    const teacherDivisions = req.user.role === 'Teacher'
+      ? await getTeacherDivisionIdsPg(req.user.id)
+      : null
+    if (teacherDivisions && teacherDivisions.length === 0) {
       return res.json({
-        data_source: 'supabase',
-        kpis: { ...kpiRow, pending_applications },
-        by_standard,
-        by_medium,
+        kpis: { total_students: 0, active_students: 0, inactive_students: 0, transferred_students: 0, graduated_students: 0, newly_admitted: 0, pending_applications: 0, incomplete_docs: 0 },
+        by_standard: [],
+        by_medium: [],
       })
-    } catch (err) {
-      console.warn('[PG /student-mgmt/dashboard fallback]', err.message)
     }
+    const studentScope = teacherDivisions
+      ? 'id IN (SELECT student_id FROM student_enrollments WHERE division_id = ANY($1::bigint[]))'
+      : 'TRUE'
+    const qualifiedStudentScope = teacherDivisions
+      ? 's.id IN (SELECT student_id FROM student_enrollments WHERE division_id = ANY($1::bigint[]))'
+      : 'TRUE'
+    const scopeParams = [teacherDivisions]
+    const [kpiRow, by_standard, by_medium] = await Promise.all([
+      pgGet(`
+        SELECT
+          (SELECT COUNT(*)::int FROM students WHERE ${studentScope}) AS total_students,
+          (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND status = 'Active') AS active_students,
+          (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND status != 'Active') AS inactive_students,
+          (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND status = 'Transferred') AS transferred_students,
+          (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND status = 'Graduated') AS graduated_students,
+          (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND admission_date >= (CURRENT_DATE - 30)::text) AS newly_admitted,
+          (SELECT COUNT(*)::int FROM admissions WHERE status = 'Pending' AND $1::bigint[] IS NULL) AS pending_applications,
+          (SELECT COUNT(*)::int FROM students s WHERE ${qualifiedStudentScope} AND s.status = 'Active' AND NOT EXISTS (SELECT 1 FROM student_documents sd WHERE sd.student_id = s.id)) AS incomplete_docs
+      `, scopeParams),
+      pgAll(`
+        SELECT st.label AS name, COUNT(DISTINCT se.student_id)::int AS count
+        FROM standards st
+        LEFT JOIN divisions d ON d.standard_id = st.id
+        LEFT JOIN student_enrollments se ON se.division_id = d.id AND se.status = 'Active'
+          AND ($1::bigint[] IS NULL OR d.id = ANY($1::bigint[]))
+        WHERE $1::bigint[] IS NULL OR d.id = ANY($1::bigint[])
+        GROUP BY st.id, st.label, st.std_number
+        ORDER BY st.std_number
+      `, scopeParams),
+      pgAll(`
+        SELECT m.name, COUNT(DISTINCT s.id)::int AS count
+        FROM mediums m
+        LEFT JOIN students s ON s.medium_id = m.id AND s.status = 'Active'
+        LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+          AND ($1::bigint[] IS NULL OR se.division_id = ANY($1::bigint[]))
+        WHERE $1::bigint[] IS NULL OR se.division_id = ANY($1::bigint[])
+        GROUP BY m.id, m.name
+        ORDER BY m.id
+      `, scopeParams),
+    ])
+    return res.json({ data_source: 'supabase', kpis: kpiRow, by_standard, by_medium })
   }
   const total_students = db.prepare('SELECT COUNT(*) AS c FROM students').get().c
   const active_students = db.prepare("SELECT COUNT(*) AS c FROM students WHERE status = 'Active'").get().c
@@ -370,64 +593,65 @@ router.get('/dashboard', async (_req, res) => {
     by_standard,
     by_medium,
   })
-})
+}))
 
 // 2. All Students (with filters + strict Teacher division scoping)
-router.get('/students', async (req, res) => {
+router.get('/students', asyncHandler(async (req, res) => {
   const status = String(req.query.status || '').trim()
   const standardId = req.query.standard_id ? Number(req.query.standard_id) : null
   const divisionId = req.query.division_id ? Number(req.query.division_id) : null
   const mediumId = req.query.medium_id ? Number(req.query.medium_id) : null
   const search = String(req.query.search || '').trim().toLowerCase()
 
-  if (isPgConfigured() && req.user.role === 'Admin') {
-    try {
-      const pgParams = []
-      let pgWhere = 'WHERE 1=1'
-      if (status) { pgParams.push(status); pgWhere += ` AND s.status = $${pgParams.length}` }
-      if (standardId) { pgParams.push(standardId); pgWhere += ` AND st.id = $${pgParams.length}` }
-      if (divisionId) { pgParams.push(divisionId); pgWhere += ` AND d.id = $${pgParams.length}` }
-      if (mediumId) { pgParams.push(mediumId); pgWhere += ` AND s.medium_id = $${pgParams.length}` }
-
-      let rows = await pgAll(`
-        SELECT s.id, s.reg_no, s.full_name, s.dob, s.gender, s.status, s.admission_date,
-               s.emergency_contact, s.apaar_id, s.blood_group,
-               m.name AS medium_name, l.name AS language_name, str.name AS stream_name,
-               se.id AS enrollment_id, se.division_id, se.roll_no, se.academic_year_id,
-               st.id AS standard_id, st.std_number, st.label AS standard_label,
-               d.name AS division_name, st.label || '-' || d.name AS class_label,
-               pu.full_name AS parent_name, pu.email AS parent_email, pu.phone AS parent_phone,
-               (SELECT COUNT(*)::int FROM student_documents sd WHERE sd.student_id = s.id) AS doc_count
-        FROM students s
-        LEFT JOIN mediums m ON m.id = s.medium_id
-        LEFT JOIN languages l ON l.id = s.preferred_language_id
-        LEFT JOIN streams str ON str.id = s.stream_id
-        LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
-        LEFT JOIN divisions d ON d.id = se.division_id
-        LEFT JOIN standards st ON st.id = d.standard_id
-        LEFT JOIN parent_students ps ON ps.student_id = s.id
-        LEFT JOIN users pu ON pu.id = ps.parent_user_id
-        ${pgWhere}
-        ORDER BY st.std_number NULLS LAST, d.name NULLS LAST, se.roll_no NULLS LAST, s.full_name
-      `, pgParams)
-      // De-duplicate in case a student has multiple parents linked
-      const seen = new Set()
-      rows = rows.filter((r) => {
-        if (seen.has(r.id)) return false
-        seen.add(r.id)
-        return true
-      })
-      if (search) {
-        rows = rows.filter((r) =>
-          String(r.full_name || '').toLowerCase().includes(search) ||
-          String(r.reg_no || '').toLowerCase().includes(search) ||
-          String(r.parent_name || '').toLowerCase().includes(search)
-        )
-      }
-      return res.json({ data_source: 'supabase', students: rows })
-    } catch (err) {
-      console.warn('[PG /student-mgmt/students fallback]', err.message)
+  if (isPgConfigured()) {
+    const pgParams = []
+    let pgWhere = 'WHERE 1=1'
+    if (req.user.role === 'Teacher') {
+      const allowedDivisions = await getTeacherDivisionIdsPg(req.user.id)
+      if (allowedDivisions.length === 0) return res.json({ students: [] })
+      pgParams.push(allowedDivisions)
+      pgWhere += ` AND se.division_id = ANY($${pgParams.length}::bigint[])`
     }
+    if (status) { pgParams.push(status); pgWhere += ` AND s.status = $${pgParams.length}` }
+    if (standardId) { pgParams.push(standardId); pgWhere += ` AND st.id = $${pgParams.length}` }
+    if (divisionId) { pgParams.push(divisionId); pgWhere += ` AND d.id = $${pgParams.length}` }
+    if (mediumId) { pgParams.push(mediumId); pgWhere += ` AND s.medium_id = $${pgParams.length}` }
+
+    let rows = await pgAll(`
+      SELECT s.id, s.reg_no, s.full_name, s.dob, s.gender, s.status, s.admission_date,
+             s.emergency_contact, s.apaar_id, s.blood_group,
+             m.name AS medium_name, l.name AS language_name, str.name AS stream_name,
+             se.id AS enrollment_id, se.division_id, se.roll_no, se.academic_year_id,
+             st.id AS standard_id, st.std_number, st.label AS standard_label,
+             d.name AS division_name, st.label || '-' || d.name AS class_label,
+             pu.full_name AS parent_name, pu.email AS parent_email, pu.phone AS parent_phone,
+             (SELECT COUNT(*)::int FROM student_documents sd WHERE sd.student_id = s.id) AS doc_count
+      FROM students s
+      LEFT JOIN mediums m ON m.id = s.medium_id
+      LEFT JOIN languages l ON l.id = s.preferred_language_id
+      LEFT JOIN streams str ON str.id = s.stream_id
+      LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+      LEFT JOIN divisions d ON d.id = se.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN parent_students ps ON ps.student_id = s.id
+      LEFT JOIN users pu ON pu.id = ps.parent_user_id
+      ${pgWhere}
+      ORDER BY st.std_number NULLS LAST, d.name NULLS LAST, se.roll_no NULLS LAST, s.full_name
+    `, pgParams)
+    const seen = new Set()
+    rows = rows.filter((r) => {
+      if (seen.has(r.id)) return false
+      seen.add(r.id)
+      return true
+    })
+    if (search) {
+      rows = rows.filter((r) =>
+        String(r.full_name || '').toLowerCase().includes(search) ||
+        String(r.reg_no || '').toLowerCase().includes(search) ||
+        String(r.parent_name || '').toLowerCase().includes(search)
+      )
+    }
+    return res.json({ data_source: 'supabase', students: rows })
   }
 
   const params = []
@@ -475,10 +699,10 @@ router.get('/students', async (req, res) => {
   }
 
   return res.json({ students: rows })
-})
+}))
 
 // 3. Add New Student (multi-section + multi-child parent linking + secure invite)
-router.post('/students', requireModulePermission('Students', 'add'), async (req, res) => {
+router.post('/students', requireModulePermission('Students', 'add'), asyncHandler(async (req, res) => {
   const b = req.body || {}
   const fullName = String(b.full_name || '').trim()
   const divisionId = Number(b.division_id)
@@ -626,40 +850,47 @@ router.post('/students', requireModulePermission('Students', 'add'), async (req,
 
   logAudit(req.user.id, 'STUDENT_CREATE', 'students', createdStudentId, `${regNo} ${fullName}`)
   return res.status(201).json({ ok: true, id: createdStudentId, reg_no: regNo, linked_parent_id: linkedParentId, parent_invite_link: parentInviteLink })
-})
+}))
 
 // 5. Parent / Guardian Details directory (Teachers see ONLY parents of their assigned divisions)
-router.get('/parents', async (req, res) => {
-  if (isPgConfigured() && req.user.role === 'Admin') {
-    try {
-      const parentRows = await pgAll(`
-        SELECT u.id, u.full_name, u.email, u.phone, u.is_active
-        FROM users u JOIN roles r ON r.id = u.role_id
-        WHERE r.name = 'Parent'
-        ORDER BY u.full_name
-      `)
-      const links = await pgAll(`
-        SELECT ps.parent_user_id, s.id, s.full_name, s.reg_no, ps.relationship, se.division_id,
-               st.label || '-' || d.name AS class_label
-        FROM parent_students ps
-        JOIN students s ON s.id = ps.student_id
-        LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
-        LEFT JOIN divisions d ON d.id = se.division_id
-        LEFT JOIN standards st ON st.id = d.standard_id
-        ORDER BY s.full_name
-      `)
-      const byParent = new Map()
-      for (const l of links) {
-        if (!byParent.has(l.parent_user_id)) byParent.set(l.parent_user_id, [])
-        byParent.get(l.parent_user_id).push(l)
-      }
-      return res.json({
-        data_source: 'supabase',
-        parents: parentRows.map((p) => ({ ...p, children: byParent.get(p.id) || [] })),
-      })
-    } catch (err) {
-      console.warn('[PG /student-mgmt/parents fallback]', err.message)
+router.get('/parents', asyncHandler(async (req, res) => {
+  if (isPgConfigured()) {
+    const teacherDivisions = req.user.role === 'Teacher'
+      ? await getTeacherDivisionIdsPg(req.user.id)
+      : null
+    if (teacherDivisions && teacherDivisions.length === 0) return res.json({ parents: [] })
+    const params = teacherDivisions ? [teacherDivisions] : []
+    const parentRows = await pgAll(`
+      SELECT u.id, u.full_name, u.email, u.phone, u.is_active
+      FROM users u JOIN roles r ON r.id = u.role_id
+      WHERE r.name = 'Parent'
+      ${teacherDivisions ? `AND EXISTS (
+        SELECT 1 FROM parent_students ps
+        JOIN student_enrollments se ON se.student_id = ps.student_id AND se.status = 'Active'
+        WHERE ps.parent_user_id = u.id AND se.division_id = ANY($1::bigint[])
+      )` : ''}
+      ORDER BY u.full_name
+    `, params)
+    const links = await pgAll(`
+      SELECT ps.parent_user_id, s.id, s.full_name, s.reg_no, ps.relationship, se.division_id,
+             st.label || '-' || d.name AS class_label
+      FROM parent_students ps
+      JOIN students s ON s.id = ps.student_id
+      LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+      LEFT JOIN divisions d ON d.id = se.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      ${teacherDivisions ? 'WHERE se.division_id = ANY($1::bigint[])' : ''}
+      ORDER BY s.full_name
+    `, params)
+    const byParent = new Map()
+    for (const link of links) {
+      if (!byParent.has(link.parent_user_id)) byParent.set(link.parent_user_id, [])
+      byParent.get(link.parent_user_id).push(link)
     }
+    return res.json({
+      data_source: 'supabase',
+      parents: parentRows.map((parent) => ({ ...parent, children: byParent.get(parent.id) || [] })),
+    })
   }
   const teacherDivs = req.user.role === 'Teacher' ? getTeacherDivisionIds(req.user.id) : null
   if (teacherDivs && teacherDivs.length === 0) return res.json({ parents: [] })
@@ -683,9 +914,9 @@ router.get('/parents', async (req, res) => {
     return { ...p, children }
   }).filter((p) => !teacherDivs || p.children.length > 0)
   return res.json({ parents })
-})
+}))
 
-router.post('/parents/link', requireModulePermission('Students', 'edit'), async (req, res) => {
+router.post('/parents/link', requireModulePermission('Students', 'edit'), asyncHandler(async (req, res) => {
   const parentUserId = Number(req.body?.parent_user_id)
   const studentId = Number(req.body?.student_id)
   const relationship = String(req.body?.relationship || 'Parent').trim()
@@ -704,10 +935,10 @@ router.post('/parents/link', requireModulePermission('Students', 'edit'), async 
   }
   logAudit(req.user.id, 'PARENT_LINK', 'parent_students', studentId, `parent=${parentUserId} rel=${relationship}`)
   return res.json({ ok: true })
-})
+}))
 
 // 6. Assign Class, Division & Roll Number (preserves log)
-router.post('/assign-class', requireModulePermission('Students', 'edit'), async (req, res) => {
+router.post('/assign-class', requireModulePermission('Students', 'edit'), asyncHandler(async (req, res) => {
   const studentId = Number(req.body?.student_id)
   const divisionId = Number(req.body?.division_id)
   const rollNo = req.body?.roll_no ? Number(req.body.roll_no) : null
@@ -750,10 +981,10 @@ router.post('/assign-class', requireModulePermission('Students', 'edit'), async 
 
   logAudit(req.user.id, 'STUDENT_CLASS_ASSIGN', 'student_enrollments', studentId, `div=${divisionId} roll=${rollNo ?? '-'}`)
   return res.json({ ok: true })
-})
+}))
 
 // 7. Bulk / Individual Student Promotion (preserves previous academic-year record!)
-router.post('/promote', requireModulePermission('Students', 'approve'), async (req, res) => {
+router.post('/promote', requireModulePermission('Students', 'approve'), asyncHandler(async (req, res) => {
   const studentIds = Array.isArray(req.body?.student_ids) ? req.body.student_ids.map(Number).filter(Number.isInteger) : []
   const toYearId = Number(req.body?.to_academic_year_id)
   const toDivisionId = Number(req.body?.to_division_id)
@@ -789,9 +1020,13 @@ router.post('/promote', requireModulePermission('Students', 'approve'), async (r
   }
   logAudit(req.user.id, 'STUDENT_BULK_PROMOTE', 'student_enrollments', null, `count=${promoted} toYear=${toYearId} toDiv=${toDivisionId}`)
   return res.json({ ok: true, promoted })
-})
+}))
 
-router.get('/promotions-log', async (_req, res) => {
+router.get('/promotions-log', asyncHandler(async (req, res) => {
+  const teacherDivisions = req.user.role === 'Teacher'
+    ? (isPgConfigured() ? await getTeacherDivisionIdsPg(req.user.id) : getTeacherDivisionIds(req.user.id))
+    : null
+  if (teacherDivisions && teacherDivisions.length === 0) return res.json({ history: [] })
   if (isPgConfigured()) {
     const rows = await pgAll(`
       SELECT pl.*, s.full_name AS student_name, s.reg_no, fay.name AS from_year, tay.name AS to_year,
@@ -800,8 +1035,14 @@ router.get('/promotions-log', async (_req, res) => {
       LEFT JOIN academic_years fay ON fay.id = pl.from_academic_year_id LEFT JOIN academic_years tay ON tay.id = pl.to_academic_year_id
       LEFT JOIN divisions fd ON fd.id = pl.from_division_id LEFT JOIN standards fst ON fst.id = fd.standard_id
       LEFT JOIN divisions td ON td.id = pl.to_division_id LEFT JOIN standards tst ON tst.id = td.standard_id
-      LEFT JOIN users u ON u.id = pl.performed_by ORDER BY pl.id DESC LIMIT 100
-    `).catch(() => [])
+      LEFT JOIN users u ON u.id = pl.performed_by
+      WHERE $1::bigint[] IS NULL OR EXISTS (
+        SELECT 1 FROM student_enrollments se
+        WHERE se.student_id = pl.student_id AND se.status = 'Active'
+          AND se.division_id = ANY($1::bigint[])
+      )
+      ORDER BY pl.id DESC LIMIT 100
+    `, [teacherDivisions])
     return res.json({ history: rows })
   }
   const rows = db.prepare(`
@@ -819,23 +1060,41 @@ router.get('/promotions-log', async (_req, res) => {
     LEFT JOIN divisions td ON td.id = pl.to_division_id
     LEFT JOIN standards tst ON tst.id = td.standard_id
     LEFT JOIN users u ON u.id = pl.performed_by
+    ${teacherDivisions ? `WHERE EXISTS (
+      SELECT 1 FROM student_enrollments se
+      WHERE se.student_id = pl.student_id AND se.status = 'Active'
+        AND se.division_id IN (${teacherDivisions.map(() => '?').join(',')})
+    )` : ''}
     ORDER BY pl.id DESC LIMIT 100
-  `).all()
+  `).all(...(teacherDivisions || []))
   return res.json({ history: rows })
-})
+}))
 
 // 8. Student Documents (linked to secure_files; Teachers scoped to assigned classes)
-router.get('/documents', async (req, res) => {
+router.get('/documents', asyncHandler(async (req, res) => {
   const sid = req.query.student_id ? Number(req.query.student_id) : null
+  if (req.query.student_id && (!Number.isInteger(sid) || sid <= 0)) {
+    return res.status(400).json({ error: 'Valid student identifier is required.' })
+  }
   if (isPgConfigured()) {
     const conds = []
     const params = []
     if (sid) { params.push(sid); conds.push(`sd.student_id = $${params.length}`) }
+    if (req.user.role === 'Teacher') {
+      const teacherDivisions = await getTeacherDivisionIdsPg(req.user.id)
+      if (!teacherDivisions.length) return res.json({ documents: [] })
+      params.push(teacherDivisions)
+      conds.push(`EXISTS (
+        SELECT 1 FROM student_enrollments se
+        WHERE se.student_id = sd.student_id AND se.status = 'Active'
+          AND se.division_id = ANY($${params.length}::bigint[])
+      )`)
+    }
     const rows = await pgAll(`
       SELECT sd.*, s.full_name AS student_name, s.reg_no, u.full_name AS verified_by_name
       FROM student_documents sd JOIN students s ON s.id = sd.student_id LEFT JOIN users u ON u.id = sd.verified_by
       ${conds.length ? `WHERE ${conds.join(' AND ')}` : ''} ORDER BY sd.id DESC
-    `, params).catch(() => [])
+    `, params)
     return res.json({ documents: rows })
   }
   const teacherDivs = req.user.role === 'Teacher' ? getTeacherDivisionIds(req.user.id) : null
@@ -857,9 +1116,9 @@ router.get('/documents', async (req, res) => {
     ORDER BY sd.id DESC
   `).all(...params)
   return res.json({ documents: rows })
-})
+}))
 
-router.post('/documents', requireModulePermission('Students', 'add'), async (req, res) => {
+router.post('/documents', requireModulePermission('Students', 'add'), asyncHandler(async (req, res) => {
   const sid = Number(req.body?.student_id)
   const docType = String(req.body?.doc_type || '').trim()
   const docName = String(req.body?.doc_name || '').trim()
@@ -882,9 +1141,9 @@ router.post('/documents', requireModulePermission('Students', 'add'), async (req
   `).run(sid, fileId, docType, docName, notes, req.user.id)
   logAudit(req.user.id, 'STUDENT_DOC_UPLOAD', 'student_documents', r.lastInsertRowid, `${docType} student=${sid}`)
   return res.status(201).json({ ok: true, id: Number(r.lastInsertRowid) })
-})
+}))
 
-router.patch('/documents/:id/verify', requireModulePermission('Students', 'approve'), async (req, res) => {
+router.patch('/documents/:id/verify', requireModulePermission('Students', 'approve'), asyncHandler(async (req, res) => {
   const id = Number(req.params.id)
   const verified = Boolean(req.body?.verified)
   if (isPgConfigured()) {
@@ -895,36 +1154,67 @@ router.patch('/documents/:id/verify', requireModulePermission('Students', 'appro
   }
   logAudit(req.user.id, 'STUDENT_DOC_VERIFY', 'student_documents', id, `verified=${verified}`)
   return res.json({ ok: true, verified: verified ? 1 : 0 })
-})
+}))
 
 // 10. Student Attendance & Academic Progress Summary (Teachers scoped to assigned classes)
-router.get('/progress-overview', async (req, res) => {
-  if (isPgConfigured() && req.user.role === 'Admin') {
-    try {
-      const rows = await pgAll(`
-        SELECT s.id, s.full_name, s.reg_no, st.label || '-' || d.name AS class_label,
-               0::int AS present_days,
-               0::int AS absent_days,
-               0::int AS exam_count,
-               0::float8 AS avg_exam_pct,
-               0::int AS abacus_sessions,
-               0::int AS vedic_methods,
-               0::int AS brain_gym_sessions,
-               0::int AS quiz_attempts,
-               0::int AS writing_count,
-               0::int AS ai_sessions,
-               0::int AS attendance_pct
-        FROM students s
-        LEFT JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
-        LEFT JOIN divisions d ON d.id = se.division_id
-        LEFT JOIN standards st ON st.id = d.standard_id
-        WHERE s.status = 'Active'
-        ORDER BY st.std_number NULLS LAST, d.name NULLS LAST, s.full_name
-      `)
-      return res.json({ data_source: 'supabase', students: rows })
-    } catch (err) {
-      console.warn('[PG /student-mgmt/progress-overview fallback]', err.message)
-    }
+router.get('/progress-overview', asyncHandler(async (req, res) => {
+  if (isPgConfigured()) {
+    const teacherDivisions = req.user.role === 'Teacher'
+      ? await getTeacherDivisionIdsPg(req.user.id)
+      : null
+    if (teacherDivisions && teacherDivisions.length === 0) return res.json({ students: [] })
+    const rows = await pgAll(`
+      SELECT s.id, s.full_name, s.reg_no, st.label || '-' || d.name AS class_label,
+             COALESCE(att.present_days, 0)::int AS present_days,
+             COALESCE(att.absent_days, 0)::int AS absent_days,
+             COALESCE(exams.exam_count, 0)::int AS exam_count,
+             COALESCE(exams.avg_exam_pct, 0)::float8 AS avg_exam_pct,
+             COALESCE(abacus.sessions, 0)::int AS abacus_sessions,
+             COALESCE(vedic.methods, 0)::int AS vedic_methods,
+             COALESCE(brain_gym.sessions, 0)::int AS brain_gym_sessions,
+             COALESCE(quizzes.attempts, 0)::int AS quiz_attempts,
+             COALESCE(writing.submissions, 0)::int AS writing_count,
+             COALESCE(ai.sessions, 0)::int AS ai_sessions,
+             CASE WHEN COALESCE(att.present_days, 0) + COALESCE(att.absent_days, 0) = 0
+               THEN 0
+               ELSE ROUND(
+                 COALESCE(att.present_days, 0)::numeric
+                 / (COALESCE(att.present_days, 0) + COALESCE(att.absent_days, 0)) * 100
+               )::int
+             END AS attendance_pct
+      FROM students s
+      LEFT JOIN LATERAL (
+        SELECT division_id
+        FROM student_enrollments
+        WHERE student_id = s.id AND status = 'Active'
+        ORDER BY id DESC LIMIT 1
+      ) se ON TRUE
+      LEFT JOIN divisions d ON d.id = se.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN LATERAL (
+        SELECT
+          COUNT(*) FILTER (WHERE ast.name IN ('Present', 'Late', 'Half-day'))::int AS present_days,
+          COUNT(*) FILTER (WHERE ast.name = 'Absent')::int AS absent_days
+        FROM attendance a
+        JOIN attendance_statuses ast ON ast.id = a.status_id
+        WHERE a.student_id = s.id
+      ) att ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT COUNT(*)::int AS exam_count,
+               AVG(marks_obtained / NULLIF(max_marks, 0) * 100)::float8 AS avg_exam_pct
+        FROM exam_marks WHERE student_id = s.id
+      ) exams ON TRUE
+      LEFT JOIN LATERAL (SELECT COUNT(*)::int AS sessions FROM abacus_attempts WHERE student_id = s.id) abacus ON TRUE
+      LEFT JOIN LATERAL (SELECT COUNT(*)::int AS methods FROM vedic_progress WHERE student_id = s.id) vedic ON TRUE
+      LEFT JOIN LATERAL (SELECT COUNT(*)::int AS sessions FROM brain_gym_scores WHERE student_id = s.id) brain_gym ON TRUE
+      LEFT JOIN LATERAL (SELECT COUNT(*)::int AS attempts FROM quiz_attempts WHERE student_id = s.id) quizzes ON TRUE
+      LEFT JOIN LATERAL (SELECT COUNT(*)::int AS submissions FROM writing_submissions WHERE student_id = s.id) writing ON TRUE
+      LEFT JOIN LATERAL (SELECT COUNT(*)::int AS sessions FROM ai_teacher_history WHERE student_id = s.id) ai ON TRUE
+      WHERE s.status = 'Active'
+        AND ($1::bigint[] IS NULL OR se.division_id = ANY($1::bigint[]))
+      ORDER BY st.std_number NULLS LAST, d.name NULLS LAST, s.full_name
+    `, [teacherDivisions])
+    return res.json({ data_source: 'supabase', students: rows })
   }
   const teacherDivs = req.user.role === 'Teacher' ? getTeacherDivisionIds(req.user.id) : null
   if (teacherDivs && teacherDivs.length === 0) return res.json({ students: [] })
@@ -955,6 +1245,6 @@ router.get('/progress-overview', async (req, res) => {
     return { ...r, attendance_pct: total > 0 ? Math.round((r.present_days / total) * 100) : 0 }
   })
   return res.json({ students: rows })
-})
+}))
 
 export default router
