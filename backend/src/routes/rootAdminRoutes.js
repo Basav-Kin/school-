@@ -1288,7 +1288,7 @@ async function getRootAdminDashboardPg(today) {
       FROM fee_invoices fi
       JOIN fee_categories fc ON fc.id = fi.fee_category_id
       GROUP BY fc.id, fc.name
-      ORDER BY (collected + pending) DESC
+      ORDER BY COALESCE(SUM(fi.amount - fi.concession), 0) DESC
     `),
     pgAll(`
       SELECT a.date, COUNT(*)::int AS total,
