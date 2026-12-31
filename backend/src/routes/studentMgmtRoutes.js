@@ -523,7 +523,7 @@ router.get('/dashboard', asyncHandler(async (req, res) => {
           (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND status != 'Active') AS inactive_students,
           (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND status = 'Transferred') AS transferred_students,
           (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND status = 'Graduated') AS graduated_students,
-          (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND admission_date >= (CURRENT_DATE - 30)::text) AS newly_admitted,
+          (SELECT COUNT(*)::int FROM students WHERE ${studentScope} AND admission_date::date >= CURRENT_DATE - 30) AS newly_admitted,
           (SELECT COUNT(*)::int FROM admissions WHERE status = 'Pending' AND $1::bigint[] IS NULL) AS pending_applications,
           (SELECT COUNT(*)::int FROM students s WHERE ${qualifiedStudentScope} AND s.status = 'Active' AND NOT EXISTS (SELECT 1 FROM student_documents sd WHERE sd.student_id = s.id)) AS incomplete_docs
       `, scopeParams),
