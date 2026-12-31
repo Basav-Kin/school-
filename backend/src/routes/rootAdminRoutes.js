@@ -1184,13 +1184,13 @@ async function getRootAdminDashboardPg(today) {
     pgAll(`
       WITH picked_date AS (
         SELECT COALESCE(
-          (SELECT MAX(date) FROM attendance WHERE date = $1),
-          (SELECT MAX(date) FROM attendance)
+          (SELECT MAX(date::date) FROM attendance WHERE date::date = $1::date),
+          (SELECT MAX(date::date) FROM attendance)
         ) AS date
       )
-      SELECT picked_date.date, ast.name, COUNT(*)::int AS cnt
+      SELECT to_char(picked_date.date, 'YYYY-MM-DD') AS date, ast.name, COUNT(*)::int AS cnt
       FROM picked_date
-      JOIN attendance a ON a.date = picked_date.date
+      JOIN attendance a ON a.date::date = picked_date.date
       JOIN attendance_statuses ast ON ast.id = a.status_id
       GROUP BY picked_date.date, ast.name
     `, [today]),
@@ -1291,12 +1291,12 @@ async function getRootAdminDashboardPg(today) {
       ORDER BY COALESCE(SUM(fi.amount - fi.concession), 0) DESC
     `),
     pgAll(`
-      SELECT a.date, COUNT(*)::int AS total,
+      SELECT to_char(a.date::date, 'YYYY-MM-DD') AS date, COUNT(*)::int AS total,
              SUM(CASE WHEN ast.name IN ('Present', 'Late', 'Half-day') THEN 1 ELSE 0 END)::int AS present
       FROM attendance a
       JOIN attendance_statuses ast ON ast.id = a.status_id
-      GROUP BY a.date
-      ORDER BY a.date ASC
+      GROUP BY a.date::date
+      ORDER BY a.date::date ASC
       LIMIT 14
     `),
     pgAll('SELECT key, value FROM topper_settings'),
@@ -1446,9 +1446,7 @@ router.get('/dashboard', async (_req, res) => {
       return res.json(await getRootAdminDashboardPg(today))
     } catch (err) {
       console.warn('[PG /root-admin/dashboard]', err.message)
-      const response = { error: 'Could not load Root Admin dashboard.' }
-      if (_req.query.diagnostics === '1') response.details = err.message
-      return res.status(500).json(response)
+      return res.status(500).json({ error: 'Could not load Root Admin dashboard.' })
     }
   }
 
