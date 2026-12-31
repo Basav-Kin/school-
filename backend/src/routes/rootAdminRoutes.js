@@ -1204,7 +1204,7 @@ async function getRootAdminDashboardPg(today) {
     `),
     pgAll(`
       SELECT e.id, e.name, e.start_date, et.name AS exam_type
-      FROM exams e JOIN exam_types et ON et.id = e.exam_type_id
+      FROM exams e LEFT JOIN exam_types et ON et.id = e.exam_type_id
       WHERE e.start_date >= $1
       ORDER BY e.start_date ASC
       LIMIT 6
@@ -1321,7 +1321,7 @@ async function getRootAdminDashboardPg(today) {
   if (examsFallback) {
     upcomingExams = await pgAll(`
       SELECT e.id, e.name, e.start_date, et.name AS exam_type
-      FROM exams e JOIN exam_types et ON et.id = e.exam_type_id
+      FROM exams e LEFT JOIN exam_types et ON et.id = e.exam_type_id
       ORDER BY e.start_date DESC
       LIMIT 6
     `)

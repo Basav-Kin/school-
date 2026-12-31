@@ -102,6 +102,10 @@ export async function ensurePgBootstrap() {
       ALTER TABLE IF EXISTS topper_records
       ADD COLUMN IF NOT EXISTS show_in_public_banner INTEGER NOT NULL DEFAULT 1
     `)
+    await pgQuery(`
+      ALTER TABLE IF EXISTS exams
+      ADD COLUMN IF NOT EXISTS exam_type_id INTEGER
+    `)
     // Ensure Communication tables exist in PostgreSQL (zero manual SQL needed)
     await pgQuery(`
       CREATE TABLE IF NOT EXISTS notices (
