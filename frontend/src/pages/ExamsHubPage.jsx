@@ -220,7 +220,15 @@ export default function ExamsHubPage({ user, activeChild }) {
     } else if (tab === 'ranks') {
       const qs = new URLSearchParams()
       if (examId) qs.set('exam_id', examId)
-      if (divisionId) qs.set('division_id', divisionId)
+      if (isParent) {
+        if (!activeChild?.id) {
+          setRanks([])
+          return
+        }
+        qs.set('student_id', String(activeChild.id))
+      } else if (divisionId) {
+        qs.set('division_id', divisionId)
+      }
       api(`/api/exam-mgmt/rank-list?${qs.toString()}`).then((d) => setRanks(d.ranks || [])).catch((e) => setErr(e.message))
     } else if (tab === 'grades') {
       api('/api/exam-mgmt/grade-scales').then((d) => setGradeScales(d.grade_scales || [])).catch((e) => setErr(e.message))

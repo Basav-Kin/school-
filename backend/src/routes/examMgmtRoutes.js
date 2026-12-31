@@ -1,7 +1,7 @@
 import { Router } from 'express'
 import { db } from '../db.js'
 import { isPgConfigured, pgAll, pgGet, pgQuery, pgTransaction } from '../pgDb.js'
-import { canAccessStudent, canAccessStudentPg, getParentStudentIds, getParentStudentIdsPg, logAudit, requireAuth, requireRole } from '../auth.js'
+import { canAccessStudent, canAccessStudentPg, getParentStudentIds, getParentStudentIdsPg, logAudit, requireAuth, requireParentMode, requireRole } from '../auth.js'
 
 export function initExamMgmt() {
   if (isPgConfigured()) return
@@ -989,9 +989,29 @@ router.get('/hall-tickets/:examId', requireRole('Admin', 'Teacher', 'Parent'), a
 }))
 
 // Tie-aware Rank List & Sync to School Toppers
-router.get('/rank-list', requireRole('Admin', 'Teacher'), asyncHandler(async (req, res) => {
+router.get('/rank-list', requireRole('Admin', 'Teacher', 'Parent'), requireParentMode, asyncHandler(async (req, res) => {
   const examId = req.query.exam_id ? Number(req.query.exam_id) : null
-  const divisionId = req.query.division_id ? Number(req.query.division_id) : null
+  let divisionId = req.query.division_id ? Number(req.query.division_id) : null
+  let parentStudentId = null
+
+  if (req.user.role === 'Parent') {
+    parentStudentId = Number(req.query.student_id)
+    if (!Number.isInteger(parentStudentId) || parentStudentId <= 0) {
+      return res.status(400).json({ error: 'Select a linked child to view their rank.' })
+    }
+    const canAccessChild = isPgConfigured()
+      ? await canAccessStudentPg(req.user, parentStudentId)
+      : canAccessStudent(req.user, parentStudentId)
+    if (!canAccessChild) {
+      return res.status(403).json({ error: 'You can only view ranks for your linked child.' })
+    }
+
+    const enrollment = isPgConfigured()
+      ? await pgGet("SELECT division_id FROM student_enrollments WHERE student_id = $1 AND status = 'Active' ORDER BY id DESC LIMIT 1", [parentStudentId])
+      : db.prepare("SELECT division_id FROM student_enrollments WHERE student_id = ? AND status = 'Active' ORDER BY id DESC LIMIT 1").get(parentStudentId)
+    if (!enrollment?.division_id) return res.json({ ranks: [] })
+    divisionId = Number(enrollment.division_id)
+  }
 
   let rows
   let gradeFn = (pct) => deriveGrade(pct || 0)
@@ -1075,7 +1095,10 @@ router.get('/rank-list', requireRole('Admin', 'Teacher'), asyncHandler(async (re
     }
   })
 
-  return res.json({ ranks: ranked })
+  const visibleRanks = parentStudentId === null
+    ? ranked
+    : ranked.filter((row) => Number(row.student_id) === parentStudentId)
+  return res.json({ ranks: visibleRanks })
 }))
 
 router.post('/sync-toppers', requireRole('Admin'), asyncHandler(async (req, res) => {
