@@ -1,7 +1,7 @@
 import crypto from 'node:crypto'
 import { Router } from 'express'
 import { db } from '../db.js'
-import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery, pgTransaction } from '../pgDb.js'
 import {
   canAccessStudent,
   canAccessStudentPg,
@@ -315,14 +315,25 @@ router.post('/subjects', requireRole('Admin'), (req, res) => {
 })
 
 // 7. Teacher & Staff Attendance
-router.get('/staff-attendance', requireRole('Admin', 'Teacher'), (req, res) => {
+router.get('/staff-attendance', requireRole('Admin', 'Teacher'), async (req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const rows = req.user.role === 'Admin'
+        ? await pgAll('SELECT sa.*, u.full_name, r.name AS role_name FROM staff_attendance sa JOIN users u ON u.id = sa.staff_user_id JOIN roles r ON r.id = u.role_id ORDER BY sa.date DESC')
+        : await pgAll('SELECT sa.*, u.full_name, r.name AS role_name FROM staff_attendance sa JOIN users u ON u.id = sa.staff_user_id JOIN roles r ON r.id = u.role_id WHERE sa.staff_user_id = $1 ORDER BY sa.date DESC', [req.user.id])
+      return res.json({ staff_attendance: rows })
+    } catch (err) {
+      console.error('[PG /extras/staff-attendance]', err.message)
+      return res.status(500).json({ error: 'Could not load staff attendance.' })
+    }
+  }
   const rows = req.user.role === 'Admin'
     ? db.prepare('SELECT sa.*, u.full_name, r.name AS role_name FROM staff_attendance sa JOIN users u ON u.id = sa.staff_user_id JOIN roles r ON r.id = u.role_id ORDER BY sa.date DESC').all()
     : db.prepare('SELECT sa.*, u.full_name, r.name AS role_name FROM staff_attendance sa JOIN users u ON u.id = sa.staff_user_id JOIN roles r ON r.id = u.role_id WHERE sa.staff_user_id = ? ORDER BY sa.date DESC').all(req.user.id)
   return res.json({ staff_attendance: rows })
 })
 
-router.post('/staff-attendance', requireRole('Admin'), (req, res) => {
+router.post('/staff-attendance', requireRole('Admin'), async (req, res) => {
   const staffId = Number(req.body?.staff_user_id)
   const date = String(req.body?.date || '').trim()
   const status = String(req.body?.status || '')
@@ -340,6 +351,32 @@ router.post('/staff-attendance', requireRole('Admin'), (req, res) => {
   const dbStatus = statusMap[status]
   if (!Number.isInteger(staffId) || !/^\d{4}-\d{2}-\d{2}$/.test(date) || !dbStatus) {
     return res.status(400).json({ error: 'Valid staff_user_id, date, and status required.' })
+  }
+  if (isPgConfigured()) {
+    try {
+      const staff = await pgGet('SELECT id FROM users WHERE id = $1', [staffId])
+      if (!staff) return res.status(404).json({ error: 'Staff member not found.' })
+      await pgTransaction(async ({ query, get }) => {
+        await query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [staffId, date])
+        const existing = await get(
+          'SELECT id FROM staff_attendance WHERE staff_user_id = $1 AND date::text = $2 ORDER BY id LIMIT 1 FOR UPDATE',
+          [staffId, date]
+        )
+        if (existing) {
+          await query('UPDATE staff_attendance SET status = $1, marked_by = $2 WHERE id = $3', [dbStatus, req.user.id, existing.id])
+        } else {
+          await query(
+            'INSERT INTO staff_attendance (staff_user_id, date, status, marked_by) VALUES ($1, $2, $3, $4)',
+            [staffId, date, dbStatus, req.user.id]
+          )
+        }
+      })
+      logAudit(req.user.id, 'STAFF_ATTENDANCE', 'staff_attendance', staffId, `${date}: ${status}`)
+      return res.status(201).json({ ok: true })
+    } catch (err) {
+      console.error('[PG POST /extras/staff-attendance]', err.message)
+      return res.status(500).json({ error: 'Could not save staff attendance.' })
+    }
   }
   db.prepare(`
     INSERT INTO staff_attendance (staff_user_id, date, status, marked_by)
