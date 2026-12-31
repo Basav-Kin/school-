@@ -98,6 +98,10 @@ export async function ensurePgBootstrap() {
       INSERT INTO roles (name) VALUES ('Admin'), ('Teacher'), ('Parent')
       ON CONFLICT (name) DO NOTHING
     `)
+    await pgQuery(`
+      ALTER TABLE IF EXISTS topper_records
+      ADD COLUMN IF NOT EXISTS show_in_public_banner INTEGER NOT NULL DEFAULT 1
+    `)
     // Ensure Communication tables exist in PostgreSQL (zero manual SQL needed)
     await pgQuery(`
       CREATE TABLE IF NOT EXISTS notices (
