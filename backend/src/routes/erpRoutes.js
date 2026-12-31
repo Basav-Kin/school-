@@ -157,6 +157,35 @@ router.get('/dashboard', async (req, res) => {
   }
 
   if (role === 'Teacher') {
+    if (isPgConfigured()) {
+      try {
+        const divIds = await getTeacherDivisionIdsPg(id)
+        const [studentRow, hwRow, writingRow] = await Promise.all([
+          divIds.length
+            ? pgGet(`
+                SELECT COUNT(DISTINCT student_id)::int AS c
+                FROM student_enrollments
+                WHERE status = 'Active' AND division_id = ANY($1::integer[])
+              `, [divIds])
+            : Promise.resolve({ c: 0 }),
+          pgGet('SELECT COUNT(*)::int AS c FROM homework WHERE teacher_user_id = $1', [id]),
+          pgGet('SELECT COUNT(*)::int AS c FROM writing_submissions'),
+        ])
+        return res.json({
+          source: 'postgres',
+          stats: [
+            { label: 'Assigned Classes', value: divIds.length },
+            { label: 'Assigned Students', value: studentRow?.c ?? 0 },
+            { label: 'Homework Posted', value: hwRow?.c ?? 0 },
+            { label: 'Writing Submissions', value: writingRow?.c ?? 0 },
+          ],
+        })
+      } catch (err) {
+        console.warn('[PG /erp/dashboard teacher]', err.message)
+        return res.status(500).json({ error: 'Could not load teacher dashboard.' })
+      }
+    }
+
     const divIds = getTeacherDivisionIds(id)
     const students = divIds.length
       ? db.prepare(`SELECT COUNT(DISTINCT student_id) AS c FROM student_enrollments WHERE status = 'Active' AND division_id IN (${divIds.map(() => '?').join(',')})`).get(...divIds).c
@@ -174,6 +203,48 @@ router.get('/dashboard', async (req, res) => {
   }
 
   // Parent scoped to requested child
+  if (isPgConfigured()) {
+    try {
+      const childId = Number(req.query.student_id) || (await getParentStudentIdsPg(id))[0]
+      if (!childId || !(await canAccessStudentPg(req.user, childId))) return res.json({ stats: [] })
+
+      const [totalRow, presentRow, avgRow, feeRow, progressRow] = await Promise.all([
+        pgGet('SELECT COUNT(*)::int AS c FROM attendance WHERE student_id = $1', [childId]),
+        pgGet(`
+          SELECT COUNT(*)::int AS c
+          FROM attendance a
+          JOIN attendance_statuses s ON s.id = a.status_id
+          WHERE a.student_id = $1 AND s.name IN ('Present', 'Late', 'Half-day')
+        `, [childId]),
+        pgGet(`
+          SELECT AVG(marks_obtained * 100.0 / NULLIF(max_marks, 0)) AS avg
+          FROM exam_marks WHERE student_id = $1
+        `, [childId]),
+        pgGet(`
+          SELECT COALESCE(SUM(amount - concession), 0)::numeric AS t
+          FROM fee_invoices WHERE student_id = $1 AND status != 'Paid'
+        `, [childId]),
+        pgGet('SELECT maths_stars FROM learning_progress WHERE student_id = $1', [childId]),
+      ])
+      const total = Number(totalRow?.c || 0)
+      const present = Number(presentRow?.c || 0)
+      const pct = total ? Math.round((present / total) * 100) : 0
+      const average = avgRow?.avg == null ? null : Number(avgRow.avg)
+      return res.json({
+        source: 'postgres',
+        stats: [
+          { label: 'Attendance', value: `${pct}%` },
+          { label: 'Exam Average', value: average == null ? 'N/A' : `${Math.round(average)}%` },
+          { label: 'Pending Fees', value: `₹${Number(feeRow?.t || 0).toLocaleString('en-IN')}` },
+          { label: 'Academy Stars', value: `⭐ ${Number(progressRow?.maths_stars || 0)}` },
+        ],
+      })
+    } catch (err) {
+      console.warn('[PG /erp/dashboard parent]', err.message)
+      return res.status(500).json({ error: 'Could not load parent dashboard.' })
+    }
+  }
+
   const childId = Number(req.query.student_id) || getParentStudentIds(id)[0]
   if (!childId || !canAccessStudent(req.user, childId)) return res.json({ stats: [] })
 

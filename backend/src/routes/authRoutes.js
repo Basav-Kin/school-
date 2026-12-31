@@ -14,8 +14,10 @@ import {
   verifyPassword,
 } from '../auth.js'
 import {
+  getModulePermissionsAndScopesPg,
   getModulePermissionsAndScopes,
   getSubAdminAccess,
+  getSubAdminAccessPg,
   getSystemSetting,
   hashInviteToken,
   parseDeviceLabel,
@@ -140,33 +142,14 @@ async function getUserWithContextPg(userId) {
   }
 
   if (row.role_name === 'Admin') {
-    if (user.is_root_admin) {
-      // System-protected Root Admin always holds full permissions & sections
-      const fullAccess = getSubAdminAccess(row.id)
-      user.permissions = [
-        'manage_students', 'manage_staff', 'manage_academics', 'manage_fees',
-        'manage_comms', 'manage_content', 'manage_operations', 'view_reports', 'view_audit_logs',
-      ]
-      user.allowed_sections = fullAccess?.allowed_sections?.length
-        ? fullAccess.allowed_sections
-        : ['dashboard', 'today', 'students', 'timetable', 'attendance', 'homework', 'marks', 'fees', 'comms', 'transport', 'library', 'ai-teacher', 'abacus', 'vedic', 'brain-gym', 'daily-news', 'writing', 'academy', 'championship', 'ai-suite', 'reports', 'content-hub', 'manage-learning', 'staff', 'audit']
-      user.module_permissions = {}
-      user.scopes = { all_standards: true, all_divisions: true, all_subjects: true }
-    } else {
-      const modRows = await pgAll('SELECT * FROM sub_admin_module_permissions WHERE user_id = $1', [Number(row.id)]).catch(() => [])
-      const matrix = {}
-      for (const m of modRows) {
-        matrix[m.module_name] = {
-          view: Boolean(m.can_view),
-          add: Boolean(m.can_add),
-          edit: Boolean(m.can_edit),
-          delete: Boolean(m.can_delete),
-          approve: Boolean(m.can_approve),
-        }
-      }
-      user.module_permissions = matrix
-      user.scopes = { all_standards: true, all_divisions: true, all_subjects: true }
-    }
+    const [access, detailed] = await Promise.all([
+      getSubAdminAccessPg(row.id, user.is_root_admin),
+      getModulePermissionsAndScopesPg(row.id, user.is_root_admin),
+    ])
+    user.permissions = access.permissions
+    user.allowed_sections = access.allowed_sections
+    user.module_permissions = detailed.matrix
+    user.scopes = detailed.scopes
   }
 
   if (row.role_name === 'Parent') {

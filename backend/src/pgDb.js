@@ -88,7 +88,7 @@ function hashPgPassword(password) {
 }
 
 /**
- * Ensures the protected Root Admin account exists in Supabase PostgreSQL
+ * Ensures the protected Root Admin account exists in PostgreSQL
  * so auth migration never locks out the administrator. Safe to run on every boot.
  */
 export async function ensurePgBootstrap() {

@@ -1,6 +1,6 @@
 # School ERP Secure
 
-A standalone, lightweight School ERP + multilingual learning suite (**React + Vite** + **Node.js/Express** + **SQLite**), inspired by Frappe Education + `school-learning-v2`, built with strong role-based security out of the box.
+A standalone, lightweight School ERP + multilingual learning suite (**React + Vite** + **Node.js/Express** + **PostgreSQL**, with a SQLite-to-PostgreSQL migration utility), inspired by Frappe Education + `school-learning-v2`, built with strong role-based security out of the box.
 
 ## Security Features Included
 - **Password Hashing:** `scrypt` with per-user random salt and `timingSafeEqual` verification (`node:crypto`).
@@ -10,15 +10,16 @@ A standalone, lightweight School ERP + multilingual learning suite (**React + Vi
   - Students can only view/pay their own records; Parents only view their linked child's records.
   - Only `Admin` / `Teacher` can mark attendance, record grades, review admissions, or manage learning items.
 - **Anti-Cheat Answer Checking:** `GET /api/learning/items` never sends `correct_option` to students; answers are checked server-side via `POST /api/learning/check-answer`.
-- **Web Hardening:** `helmet` (CSP & security headers), strict `cors`, rate limiting (`express-rate-limit`), parameterized SQL queries (`node:sqlite`), and generic error responses (no stack traces leaked).
+- **Web Hardening:** `helmet` (CSP & security headers), strict `cors`, rate limiting (`express-rate-limit`), parameterized SQL queries, and generic error responses (no stack traces leaked).
 
 ## Run on Localhost
 ```powershell
-cd "f:\KinetiQ_Studioss\School-ERP-Secure\backend"
+cd backend
 npm install
+$env:DATABASE_URL = "<your Neon pooled connection string>"
 npm start
 ```
-Then open **`http://localhost:4000`** (serves both the built React frontend and API from a single port!).
+The backend requires `DATABASE_URL` and will not start without a PostgreSQL connection. Initialize the database with `backend/schema.full.postgres.sql` or migrate local SQLite data using the instructions in [`DEPLOYMENT.md`](DEPLOYMENT.md). Set `PORT` if you need a different local port.
 
 *(For frontend hot-reload during development, also run `cd frontend && npm run dev` and open `http://localhost:5173`.)*
 

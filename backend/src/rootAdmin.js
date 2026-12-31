@@ -611,6 +611,80 @@ export function getModulePermissionsAndScopes(userId) {
   }
 }
 
+export async function getModulePermissionsAndScopesPg(userId, isRootAdmin = false) {
+  const matrix = Object.fromEntries(
+    PERMISSION_MODULES.map(({ key }) => [
+      key,
+      { view: isRootAdmin, add: isRootAdmin, edit: isRootAdmin, delete: isRootAdmin, approve: isRootAdmin },
+    ])
+  )
+  if (isRootAdmin) {
+    return {
+      matrix,
+      scopes: {
+        all_standards: true,
+        all_divisions: true,
+        all_subjects: true,
+        all_academic_years: true,
+        all_departments: true,
+        standard_ids: [],
+        division_ids: [],
+        subject_ids: [],
+        academic_year_ids: [],
+        department_names: [],
+        can_export_reports: true,
+        can_approve_publish_content: true,
+        can_access_financials: true,
+      },
+    }
+  }
+
+  const uid = Number(userId)
+  const [permissionRows, scopeRow, standardRows, divisionRows, subjectRows, yearRows, departmentRows] = await Promise.all([
+    pgAll(`
+      SELECT module_key, can_view, can_add, can_edit, can_delete, can_approve
+      FROM sub_admin_module_permissions WHERE user_id = $1
+    `, [uid]),
+    pgGet('SELECT * FROM sub_admin_scopes WHERE user_id = $1', [uid]),
+    pgAll('SELECT standard_id FROM sub_admin_scope_standards WHERE user_id = $1', [uid]),
+    pgAll('SELECT division_id FROM sub_admin_scope_divisions WHERE user_id = $1', [uid]),
+    pgAll('SELECT subject_id FROM sub_admin_scope_subjects WHERE user_id = $1', [uid]),
+    pgAll('SELECT academic_year_id FROM sub_admin_scope_academic_years WHERE user_id = $1', [uid]),
+    pgAll('SELECT department_name FROM sub_admin_scope_departments WHERE user_id = $1', [uid]),
+  ])
+
+  for (const row of permissionRows) {
+    if (matrix[row.module_key]) {
+      matrix[row.module_key] = {
+        view: Number(row.can_view) === 1,
+        add: Number(row.can_add) === 1,
+        edit: Number(row.can_edit) === 1,
+        delete: Number(row.can_delete) === 1,
+        approve: Number(row.can_approve) === 1,
+      }
+    }
+  }
+
+  return {
+    matrix,
+    scopes: {
+      all_standards: scopeRow ? Number(scopeRow.all_standards) === 1 : true,
+      all_divisions: scopeRow ? Number(scopeRow.all_divisions) === 1 : true,
+      all_subjects: scopeRow ? Number(scopeRow.all_subjects) === 1 : true,
+      all_academic_years: scopeRow ? Number(scopeRow.all_academic_years) === 1 : true,
+      all_departments: scopeRow ? Number(scopeRow.all_departments) === 1 : true,
+      standard_ids: standardRows.map((row) => Number(row.standard_id)),
+      division_ids: divisionRows.map((row) => Number(row.division_id)),
+      subject_ids: subjectRows.map((row) => Number(row.subject_id)),
+      academic_year_ids: yearRows.map((row) => Number(row.academic_year_id)),
+      department_names: departmentRows.map((row) => row.department_name),
+      can_export_reports: scopeRow ? Number(scopeRow.can_export_reports) === 1 : false,
+      can_approve_publish_content: scopeRow ? Number(scopeRow.can_approve_publish_content) === 1 : false,
+      can_access_financials: scopeRow ? Number(scopeRow.can_access_financials) === 1 : false,
+    },
+  }
+}
+
 export function setModulePermissionsAndScopes(userId, matrix, scopes) {
   const uid = Number(userId)
 
