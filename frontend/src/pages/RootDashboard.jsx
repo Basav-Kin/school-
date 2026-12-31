@@ -437,7 +437,7 @@ export default function RootDashboard({ onNavigate }) {
           </h3>
           <div style={{ display: 'grid', gap: 6, fontSize: 13 }}>
             <StatRow label="API Status" value={system_health.status} />
-            <StatRow label="Database" value={data.data_source === 'supabase' ? 'Supabase PG' : `SQLite (${system_health.db_size_kb} KB)`} />
+            <StatRow label="Database" value={data.data_source === 'postgres' || data.data_source === 'supabase' ? 'PostgreSQL' : `SQLite (${system_health.db_size_kb} KB)`} />
             <StatRow label="Server Uptime" value={formatUptime(system_health.uptime_seconds)} />
             <StatRow label="Memory (RSS)" value={`${system_health.memory_mb} MB`} />
             <StatRow label="Node Runtime" value={system_health.node_version} />

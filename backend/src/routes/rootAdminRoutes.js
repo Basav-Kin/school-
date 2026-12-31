@@ -1148,12 +1148,311 @@ router.get('/settings', async (_req, res) => {
   return res.json({ settings, rows })
 })
 
+async function getRootAdminDashboardPg(today) {
+  const [
+    counts,
+    attendanceRows,
+    feeRow,
+    scheduledExams,
+    perfRow,
+    subjectPerformance,
+    academy,
+    aiByCharacter,
+    aiRecent,
+    textbookStatus,
+    pendingApprovals,
+    recentActivities,
+    settingsRows,
+    dbSizeRow,
+    feeSeries,
+    attendanceTrend,
+    topperSettings,
+    top3,
+  ] = await Promise.all([
+    pgGet(`
+      SELECT
+        (SELECT COUNT(*)::int FROM students) AS total_students,
+        (SELECT COUNT(*)::int FROM students WHERE status = 'Active') AS active_students,
+        (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher') AS total_teachers,
+        (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Parent') AS total_parents,
+        (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Admin' AND COALESCE(u.is_root_admin, FALSE) = FALSE) AS total_sub_admins,
+        (SELECT COUNT(*)::int FROM users WHERE is_active = FALSE) AS disabled_accounts,
+        (SELECT COUNT(*)::int FROM standards) AS total_standards,
+        (SELECT COUNT(*)::int FROM divisions) AS total_divisions,
+        (SELECT COUNT(*)::int FROM subjects) AS total_subjects
+    `),
+    pgAll(`
+      WITH picked_date AS (
+        SELECT COALESCE(
+          (SELECT MAX(date) FROM attendance WHERE date = $1),
+          (SELECT MAX(date) FROM attendance)
+        ) AS date
+      )
+      SELECT picked_date.date, ast.name, COUNT(*)::int AS cnt
+      FROM picked_date
+      JOIN attendance a ON a.date = picked_date.date
+      JOIN attendance_statuses ast ON ast.id = a.status_id
+      GROUP BY picked_date.date, ast.name
+    `, [today]),
+    pgGet(`
+      SELECT
+        COALESCE(SUM(CASE WHEN status = 'Paid' THEN amount - concession ELSE 0 END), 0)::float8 AS collected,
+        COALESCE(SUM(CASE WHEN status != 'Paid' THEN amount - concession ELSE 0 END), 0)::float8 AS pending,
+        COUNT(CASE WHEN status != 'Paid' THEN 1 END)::int AS pending_invoices,
+        COUNT(*)::int AS total_invoices
+      FROM fee_invoices
+    `),
+    pgAll(`
+      SELECT e.id, e.name, e.start_date, et.name AS exam_type
+      FROM exams e JOIN exam_types et ON et.id = e.exam_type_id
+      WHERE e.start_date >= $1
+      ORDER BY e.start_date ASC
+      LIMIT 6
+    `, [today]),
+    pgGet(`
+      SELECT
+        COUNT(*)::int AS entries,
+        COALESCE(ROUND(AVG(CASE WHEN max_marks > 0 THEN (marks_obtained * 100.0 / max_marks)::numeric END), 1), 0) AS avg_pct,
+        COALESCE(ROUND(MAX(CASE WHEN max_marks > 0 THEN (marks_obtained * 100.0 / max_marks)::numeric END), 1), 0) AS highest_pct,
+        COALESCE(ROUND(MIN(CASE WHEN max_marks > 0 THEN (marks_obtained * 100.0 / max_marks)::numeric END), 1), 0) AS lowest_pct
+      FROM exam_marks
+    `),
+    pgAll(`
+      SELECT sub.name AS subject,
+             ROUND(AVG(CASE WHEN m.max_marks > 0 THEN (m.marks_obtained * 100.0 / m.max_marks)::numeric END), 1) AS avg_pct,
+             COUNT(*)::int AS records
+      FROM exam_marks m JOIN subjects sub ON sub.id = m.subject_id
+      GROUP BY sub.id, sub.name
+      ORDER BY avg_pct DESC
+      LIMIT 6
+    `),
+    pgGet(`
+      SELECT
+        (SELECT COUNT(*)::int FROM abacus_attempts) AS abacus_attempts,
+        (SELECT COUNT(*)::int FROM vedic_progress) AS vedic_sessions,
+        (SELECT COUNT(*)::int FROM brain_gym_scores) AS brain_gym_scores,
+        (SELECT COUNT(*)::int FROM daily_lesson_completions) AS daily_lessons_completed,
+        (SELECT COUNT(*)::int FROM quiz_attempts) AS quiz_attempts,
+        (SELECT COUNT(*)::int FROM writing_submissions) AS writing_submissions,
+        (SELECT COALESCE(SUM(maths_stars), 0)::int FROM learning_progress) AS total_maths_stars,
+        (SELECT COALESCE(SUM(gk_correct), 0)::int FROM learning_progress) AS total_gk_correct,
+        (SELECT COUNT(*)::int FROM ai_teacher_history) AS total_ai_queries
+    `),
+    pgAll(`
+      SELECT character_key, COUNT(*)::int AS queries
+      FROM ai_teacher_history
+      GROUP BY character_key
+      ORDER BY queries DESC
+    `),
+    pgAll(`
+      SELECT h.id, h.character_key, h.topic_query, h.created_at, s.full_name AS student_name
+      FROM ai_teacher_history h LEFT JOIN students s ON s.id = h.student_id
+      ORDER BY h.id DESC
+      LIMIT 5
+    `),
+    pgGet(`
+      SELECT
+        (SELECT COUNT(*)::int FROM chapters) AS chapters_total,
+        (SELECT COUNT(*)::int FROM topics) AS topics_total,
+        (SELECT COUNT(*)::int FROM syllabus_progress WHERE is_completed = 1) AS chapters_completed,
+        (SELECT COUNT(*)::int FROM daily_lessons) AS daily_lessons_total,
+        (SELECT COUNT(*)::int FROM daily_lessons WHERE is_approved = 1) AS daily_lessons_approved,
+        (SELECT COUNT(*)::int FROM daily_lessons WHERE is_approved = 0) AS daily_lessons_pending,
+        (SELECT COUNT(*)::int FROM secure_files) AS uploaded_files
+    `),
+    pgGet(`
+      SELECT
+        (SELECT COUNT(*)::int FROM content_items WHERE status IN ('Draft', 'Awaiting Approval')) AS content_hub,
+        (SELECT COUNT(*)::int FROM daily_news WHERE status IN ('Draft', 'Pending Review', 'Awaiting Approval')) AS daily_news,
+        (SELECT COUNT(*)::int FROM learning_items WHERE is_approved = 0) AS gk_items,
+        (SELECT COUNT(*)::int FROM attendance_corrections WHERE status = 'Pending') AS attendance_corrections,
+        (SELECT COUNT(*)::int FROM staff_leaves WHERE status = 'Pending') AS staff_leaves,
+        (SELECT COUNT(*)::int FROM content_reports WHERE status = 'Open') AS content_reports,
+        (SELECT COUNT(*)::int FROM admissions WHERE status IN ('Pending', 'New', 'Applied')) AS admissions
+    `),
+    pgAll(`
+      SELECT a.id, a.action, a.entity_type, a.entity_id, a.details, a.created_at,
+             u.full_name, u.email, r.name AS role_name
+      FROM audit_logs a
+      LEFT JOIN users u ON u.id = a.user_id
+      LEFT JOIN roles r ON r.id = u.role_id
+      ORDER BY a.id DESC
+      LIMIT 12
+    `),
+    pgAll('SELECT key, value FROM system_settings'),
+    pgGet('SELECT pg_database_size(current_database()) AS bytes'),
+    pgAll(`
+      SELECT fc.name AS category,
+             COALESCE(SUM(CASE WHEN fi.status = 'Paid' THEN fi.amount - fi.concession ELSE 0 END), 0)::float8 AS collected,
+             COALESCE(SUM(CASE WHEN fi.status != 'Paid' THEN fi.amount - fi.concession ELSE 0 END), 0)::float8 AS pending
+      FROM fee_invoices fi
+      JOIN fee_categories fc ON fc.id = fi.fee_category_id
+      GROUP BY fc.id, fc.name
+      ORDER BY (collected + pending) DESC
+    `),
+    pgAll(`
+      SELECT a.date, COUNT(*)::int AS total,
+             SUM(CASE WHEN ast.name IN ('Present', 'Late', 'Half-day') THEN 1 ELSE 0 END)::int AS present
+      FROM attendance a
+      JOIN attendance_statuses ast ON ast.id = a.status_id
+      GROUP BY a.date
+      ORDER BY a.date ASC
+      LIMIT 14
+    `),
+    pgAll('SELECT key, value FROM topper_settings'),
+    pgAll(`
+      SELECT t.id, t.rank_no, t.percentage, t.category, t.review_status,
+             t.parent_consent, t.is_published_public,
+             COALESCE(t.show_in_public_banner, 1) AS show_in_public_banner,
+             s.full_name AS student_name,
+             COALESCE(st.label || '-' || d.name, '') AS class_label
+      FROM topper_records t
+      JOIN students s ON s.id = t.student_id
+      LEFT JOIN divisions d ON d.id = t.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      WHERE t.review_status != 'Archived'
+      ORDER BY t.rank_no ASC, t.percentage DESC
+      LIMIT 3
+    `),
+  ])
+
+  let upcomingExams = scheduledExams
+  const examsFallback = upcomingExams.length === 0
+  if (examsFallback) {
+    upcomingExams = await pgAll(`
+      SELECT e.id, e.name, e.start_date, et.name AS exam_type
+      FROM exams e JOIN exam_types et ON et.id = e.exam_type_id
+      ORDER BY e.start_date DESC
+      LIMIT 6
+    `)
+  }
+
+  const attDate = attendanceRows[0]?.date || today
+  const isFallbackDate = attendanceRows.length > 0 && attDate !== today
+  const attTotal = attendanceRows.reduce((sum, row) => sum + Number(row.cnt), 0)
+  const attPresent = attendanceRows
+    .filter((row) => ['Present', 'Late', 'Half-day', 'Half-Day'].includes(row.name))
+    .reduce((sum, row) => sum + Number(row.cnt), 0)
+  const attendancePct = attTotal > 0 ? Math.round((attPresent / attTotal) * 1000) / 10 : 0
+  const pendingApprovalValues = Object.fromEntries(
+    Object.entries(pendingApprovals).map(([key, value]) => [key, Number(value || 0)])
+  )
+  const totalPendingApprovals = Object.values(pendingApprovalValues).reduce((sum, value) => sum + value, 0)
+  const sysSettings = Object.fromEntries(settingsRows.map((row) => [row.key, row.value]))
+  const alerts = []
+
+  if (sysSettings.maintenance_mode === 'true') {
+    alerts.push({ level: 'warning', message: 'Maintenance mode is currently enabled.' })
+  }
+  if (totalPendingApprovals > 0) {
+    alerts.push({ level: 'info', message: `${totalPendingApprovals} item(s) waiting for administrative approval.` })
+  }
+  if (Number(feeRow.pending) > 0) {
+    alerts.push({ level: 'warning', message: `${feeRow.pending_invoices} fee invoice(s) pending (Rs ${Number(feeRow.pending).toLocaleString('en-IN')}).` })
+  }
+  if (pendingApprovalValues.content_reports > 0) {
+    alerts.push({ level: 'danger', message: `${pendingApprovalValues.content_reports} open student content mistake report(s).` })
+  }
+  if (Number(counts.disabled_accounts) > 0) {
+    alerts.push({ level: 'info', message: `${counts.disabled_accounts} user account(s) are currently disabled.` })
+  }
+  if (isFallbackDate) {
+    alerts.push({ level: 'info', message: `No attendance marked for today (${today}); showing latest record (${attDate}).` })
+  }
+  if (alerts.length === 0) {
+    alerts.push({ level: 'ok', message: 'All systems healthy. No active alerts.' })
+  }
+
+  const topperSettingMap = Object.fromEntries(topperSettings.map((row) => [row.key, row.value]))
+  const memMb = Math.round((process.memoryUsage().rss / (1024 * 1024)) * 10) / 10
+  return {
+    data_source: 'postgres',
+    counts: {
+      total_students: counts.total_students,
+      active_students: counts.active_students,
+      total_teachers: counts.total_teachers,
+      total_parents: counts.total_parents,
+      total_sub_admins: counts.total_sub_admins,
+      total_standards: counts.total_standards,
+      total_divisions: counts.total_divisions,
+      total_subjects: counts.total_subjects,
+    },
+    attendance: {
+      date: attDate,
+      is_fallback: isFallbackDate,
+      percentage: attendancePct,
+      present_count: attPresent,
+      total_marked: attTotal,
+      breakdown: attendanceRows.map(({ name, cnt }) => ({ name, cnt: Number(cnt) })),
+    },
+    attendance_trend: attendanceTrend.map((row) => ({
+      date: String(row.date).slice(5),
+      percentage: Number(row.total) > 0 ? Math.round((Number(row.present) / Number(row.total)) * 1000) / 10 : 0,
+      present: Number(row.present),
+      total: Number(row.total),
+    })),
+    fees: {
+      collected: Number(feeRow.collected),
+      pending: Number(feeRow.pending),
+      pending_invoices: Number(feeRow.pending_invoices),
+      total_invoices: Number(feeRow.total_invoices),
+    },
+    fee_series: feeSeries,
+    toppers_summary: {
+      banner_enabled: topperSettingMap.public_banner_toppers_enabled !== 'false',
+      public_enabled: topperSettingMap.public_toppers_enabled !== 'false',
+      top3,
+    },
+    upcoming_exams: { is_recent_fallback: examsFallback, items: upcomingExams },
+    academic_performance: {
+      entries: Number(perfRow.entries),
+      avg_pct: Number(perfRow.avg_pct),
+      highest_pct: Number(perfRow.highest_pct),
+      lowest_pct: Number(perfRow.lowest_pct),
+      by_subject: subjectPerformance.map((row) => ({ ...row, avg_pct: Number(row.avg_pct || 0), records: Number(row.records) })),
+    },
+    learning_academy: Object.fromEntries(
+      Object.entries(academy).map(([key, value]) => [key, Number(value || 0)])
+    ),
+    ai_teacher: {
+      total_queries: Number(academy.total_ai_queries),
+      by_character: aiByCharacter,
+      recent: aiRecent,
+    },
+    textbook_status: Object.fromEntries(
+      Object.entries(textbookStatus).map(([key, value]) => [key, Number(value || 0)])
+    ),
+    pending_approvals: { total: totalPendingApprovals, breakdown: pendingApprovalValues },
+    recent_activities: recentActivities,
+    system_health: {
+      status: sysSettings.maintenance_mode === 'true' ? 'Maintenance' : 'Healthy',
+      db_connected: true,
+      db_size_kb: Math.round(Number(dbSizeRow.bytes) / 1024),
+      memory_mb: memMb,
+      uptime_seconds: Math.floor(process.uptime()),
+      node_version: process.version,
+      disabled_accounts: Number(counts.disabled_accounts),
+      section_locks_enforced: sysSettings.enforce_sub_admin_section_locks !== 'false',
+      alerts,
+    },
+  }
+}
+
 // Executive Root Admin Dashboard (strictly Root Admin only)
 router.get('/dashboard', async (_req, res) => {
   const today = new Date().toISOString().slice(0, 10)
+  if (isPgConfigured()) {
+    try {
+      return res.json(await getRootAdminDashboardPg(today))
+    } catch (err) {
+      console.warn('[PG /root-admin/dashboard]', err.message)
+      return res.status(500).json({ error: 'Could not load Root Admin dashboard.' })
+    }
+  }
+
   const count = (sql, ...args) => db.prepare(sql).get(...args)?.c || 0
 
-  // 1 & 2. People and academic structure counts (Supabase PostgreSQL primary when configured)
+  // 1 & 2. People and academic structure counts for local SQLite mode
   let totalStudents = count('SELECT COUNT(*) AS c FROM students')
   let activeStudents = count("SELECT COUNT(*) AS c FROM students WHERE status = 'Active'")
   let totalTeachers = count("SELECT COUNT(*) AS c FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher'")
@@ -1163,47 +1462,7 @@ router.get('/dashboard', async (_req, res) => {
   let totalStandards = count('SELECT COUNT(*) AS c FROM standards')
   let totalDivisions = count('SELECT COUNT(*) AS c FROM divisions')
   let totalSubjects = count('SELECT COUNT(*) AS c FROM subjects')
-  let pgFeeRow = null
   let dataSource = 'sqlite'
-
-  if (isPgConfigured()) {
-    try {
-      const pgCounts = await pgGet(`
-        SELECT
-          (SELECT COUNT(*)::int FROM students) AS total_students,
-          (SELECT COUNT(*)::int FROM students WHERE status = 'Active') AS active_students,
-          (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Teacher') AS total_teachers,
-          (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Parent') AS total_parents,
-          (SELECT COUNT(*)::int FROM users u JOIN roles r ON r.id = u.role_id WHERE r.name = 'Admin' AND u.is_root_admin = FALSE) AS total_sub_admins,
-          (SELECT COUNT(*)::int FROM users WHERE is_active = FALSE) AS disabled_accounts,
-          (SELECT COUNT(*)::int FROM standards) AS total_standards,
-          (SELECT COUNT(*)::int FROM divisions) AS total_divisions,
-          (SELECT COUNT(*)::int FROM subjects) AS total_subjects
-      `)
-      if (pgCounts) {
-        totalStudents = pgCounts.total_students
-        activeStudents = pgCounts.active_students
-        totalTeachers = pgCounts.total_teachers
-        totalParents = pgCounts.total_parents
-        totalSubAdmins = pgCounts.total_sub_admins
-        disabledAccounts = pgCounts.disabled_accounts
-        totalStandards = pgCounts.total_standards
-        totalDivisions = pgCounts.total_divisions
-        totalSubjects = pgCounts.total_subjects
-        dataSource = 'supabase'
-      }
-      pgFeeRow = await pgGet(`
-        SELECT
-          COALESCE(SUM(CASE WHEN status = 'Paid' THEN (amount - concession) ELSE 0 END), 0)::float8 AS collected,
-          COALESCE(SUM(CASE WHEN status != 'Paid' THEN (amount - concession) ELSE 0 END), 0)::float8 AS pending,
-          COUNT(CASE WHEN status != 'Paid' THEN 1 END)::int AS pending_invoices,
-          COUNT(*)::int AS total_invoices
-        FROM fee_invoices
-      `).catch(() => null)
-    } catch (err) {
-      console.warn('[PG /root-admin/dashboard fallback]', err.message)
-    }
-  }
 
   // 3. Today's attendance percentage (with latest date fallback for clarity)
   let attDate = today
@@ -1234,7 +1493,7 @@ router.get('/dashboard', async (_req, res) => {
   const attendancePct = attTotal > 0 ? Math.round((attPresent / attTotal) * 1000) / 10 : 0
 
   // 4. Fees collected and pending
-  const feeRow = pgFeeRow || db.prepare(`
+  const feeRow = db.prepare(`
     SELECT
       COALESCE(SUM(CASE WHEN status = 'Paid' THEN (amount - concession) ELSE 0 END), 0) AS collected,
       COALESCE(SUM(CASE WHEN status != 'Paid' THEN (amount - concession) ELSE 0 END), 0) AS pending,
