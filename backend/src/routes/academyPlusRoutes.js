@@ -1,6 +1,6 @@
 import { Router } from 'express'
 import { db } from '../db.js'
-import { isPgConfigured, pgAll, pgGet, pgQuery } from '../pgDb.js'
+import { isPgConfigured, pgAll, pgGet, pgQuery, pgTransaction } from '../pgDb.js'
 import {
   canAccessStudent,
   canAccessStudentPg,
@@ -29,6 +29,19 @@ async function resolveSidPg(user, reqId) {
     return Number.isInteger(sid) && (await canAccessStudentPg(user, sid)) ? sid : null
   }
   return user.role === 'Parent' ? (await getParentStudentIdsPg(user.id))[0] || null : null
+}
+
+async function getPgParentalConsentColumns() {
+  const columns = await pgAll(`
+    SELECT column_name, data_type
+    FROM information_schema.columns
+    WHERE table_schema = current_schema() AND table_name = 'parental_consents'
+  `)
+  const byName = new Map(columns.map((column) => [column.column_name, column.data_type]))
+  if (!byName.has('consent_ai_learning') || !byName.has('consent_voice_transient')) {
+    throw new Error('Parental consent columns are missing from PostgreSQL.')
+  }
+  return byName
 }
 
 // 4.2 Vedic Maths progress
@@ -485,7 +498,43 @@ function defaultPlanForStd(std) {
   ]
 }
 
-router.get('/scheduler', (req, res) => {
+router.get('/scheduler', async (req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const sid = await resolveSidPg(req.user, req.query.student_id)
+      if (!sid) return res.json({ items: [], standard: 5 })
+      const today = new Date().toISOString().slice(0, 10)
+      const stdRow = await pgGet(`
+        SELECT st.std_number FROM student_enrollments se
+        JOIN divisions d ON d.id = se.division_id
+        JOIN standards st ON st.id = d.standard_id
+        WHERE se.student_id = $1 AND se.status = 'Active' LIMIT 1
+      `, [sid])
+      const std = Number(stdRow?.std_number) || 5
+      const items = await pgTransaction(async ({ query, all }) => {
+        await query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [sid, today])
+        let planItems = await all('SELECT * FROM daily_plan_items WHERE student_id = $1 AND plan_date = $2 ORDER BY id', [sid, today])
+        if (planItems.length === 0) {
+          for (const [name, mins] of defaultPlanForStd(std)) {
+            await query(
+              `INSERT INTO daily_plan_items (student_id, plan_date, activity_name, suggested_minutes)
+               SELECT $1, $2, $3, $4
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM daily_plan_items WHERE student_id = $1 AND plan_date = $2 AND activity_name = $3
+               )`,
+              [sid, today, name, mins]
+            )
+          }
+          planItems = await all('SELECT * FROM daily_plan_items WHERE student_id = $1 AND plan_date = $2 ORDER BY id', [sid, today])
+        }
+        return planItems
+      })
+      return res.json({ student_id: sid, standard: std, plan_date: today, items })
+    } catch (err) {
+      console.error('[PG GET /plus/scheduler]', err.message)
+      return res.status(500).json({ error: 'Could not load the daily learning plan.' })
+    }
+  }
   const sid = resolveSid(req.user, req.query.student_id)
   if (!sid) return res.json({ items: [], standard: 5 })
   const today = new Date().toISOString().slice(0, 10)
@@ -506,20 +555,63 @@ router.get('/scheduler', (req, res) => {
   return res.json({ student_id: sid, standard: std, plan_date: today, items })
 })
 
-router.put('/scheduler/:id', (req, res) => {
+router.put('/scheduler/:id', async (req, res) => {
   const id = Number(req.params.id)
-  const item = db.prepare('SELECT * FROM daily_plan_items WHERE id = ?').get(id)
+  let item
+  if (isPgConfigured()) {
+    try {
+      item = await pgGet('SELECT * FROM daily_plan_items WHERE id = $1', [id])
+    } catch (err) {
+      console.error('[PG GET /plus/scheduler/:id]', err.message)
+      return res.status(500).json({ error: 'Could not load the learning-plan item.' })
+    }
+  } else {
+    item = db.prepare('SELECT * FROM daily_plan_items WHERE id = ?').get(id)
+  }
   if (!item) return res.status(404).json({ error: 'Plan item not found.' })
-  if (!canAccessStudent(req.user, item.student_id)) return res.status(403).json({ error: 'Forbidden.' })
+  const canAccess = isPgConfigured()
+    ? await canAccessStudentPg(req.user, item.student_id)
+    : canAccessStudent(req.user, item.student_id)
+  if (!canAccess) return res.status(403).json({ error: 'Forbidden.' })
   const mins = req.body?.suggested_minutes !== undefined ? Math.max(1, Math.min(120, Number(req.body.suggested_minutes))) : item.suggested_minutes
   const done = req.body?.completed !== undefined ? (req.body.completed ? 1 : 0) : item.completed
-  db.prepare('UPDATE daily_plan_items SET suggested_minutes = ?, completed = ? WHERE id = ?').run(mins, done, id)
+  if (isPgConfigured()) {
+    try {
+      await pgQuery('UPDATE daily_plan_items SET suggested_minutes = $1, completed = $2 WHERE id = $3', [mins, done, id])
+    } catch (err) {
+      console.error('[PG PUT /plus/scheduler/:id]', err.message)
+      return res.status(500).json({ error: 'Could not update the learning-plan item.' })
+    }
+  } else {
+    db.prepare('UPDATE daily_plan_items SET suggested_minutes = ?, completed = ? WHERE id = ?').run(mins, done, id)
+  }
   return res.json({ ok: true })
 })
 
 
 // 4.10 Quiz & Championship (Daily/Weekly/Monthly + personal rewards, NO public rankings!)
-router.get('/championship', (req, res) => {
+router.get('/championship', async (req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const sid = await resolveSidPg(req.user, req.query.student_id)
+      const [achievements, attempts] = sid
+        ? await Promise.all([
+            pgAll('SELECT * FROM student_achievements WHERE student_id = $1 ORDER BY earned_at DESC', [sid]),
+            pgAll('SELECT * FROM quiz_attempts WHERE student_id = $1 ORDER BY created_at DESC LIMIT 15', [sid]),
+          ])
+        : [[], []]
+      return res.json({
+        daily: ['5 GK questions', '5 maths questions', '1 reasoning puzzle', '1 vocabulary question'],
+        weekly: ['GK challenge', 'Abacus challenge', 'Mental maths challenge', 'Science quiz', 'Language challenge'],
+        monthly: ['Maths assessment', 'GK assessment', 'Brain Gym assessment', 'Writing assessment'],
+        achievements,
+        attempts,
+      })
+    } catch (err) {
+      console.error('[PG GET /plus/championship]', err.message)
+      return res.status(500).json({ error: 'Could not load championship progress.' })
+    }
+  }
   const sid = resolveSid(req.user, req.query.student_id)
   return res.json({
     daily: ['5 GK questions', '5 maths questions', '1 reasoning puzzle', '1 vocabulary question'],
@@ -530,8 +622,10 @@ router.get('/championship', (req, res) => {
   })
 })
 
-router.post('/championship/attempt', (req, res) => {
-  const sid = resolveSid(req.user, req.body?.student_id)
+router.post('/championship/attempt', async (req, res) => {
+  const sid = isPgConfigured()
+    ? await resolveSidPg(req.user, req.body?.student_id)
+    : resolveSid(req.user, req.body?.student_id)
   if (!sid) return res.status(403).json({ error: 'Valid linked student required.' })
   const cadence = ['Daily', 'Weekly', 'Monthly'].includes(req.body?.cadence) ? req.body.cadence : 'Daily'
   const name = String(req.body?.activity_name || '').trim().slice(0, 80)
@@ -539,13 +633,39 @@ router.post('/championship/attempt', (req, res) => {
   const maxScore = Math.max(1, Number(req.body?.max_score || 5))
   if (!name) return res.status(400).json({ error: 'activity_name required.' })
 
-  db.prepare('INSERT INTO quiz_attempts (student_id, cadence, activity_name, score, max_score) VALUES (?, ?, ?, ?, ?)')
-    .run(sid, cadence, name, Math.min(score, maxScore), maxScore)
+  if (isPgConfigured()) {
+    try {
+      await pgTransaction(async ({ query, get }) => {
+        const title = `${cadence} Star: ${name}`
+        if (score / maxScore >= 0.8) {
+          await query('SELECT pg_advisory_xact_lock($1::int, hashtext($2))', [sid, title])
+        }
+        await query(
+          'INSERT INTO quiz_attempts (student_id, cadence, activity_name, score, max_score) VALUES ($1, $2, $3, $4, $5)',
+          [sid, cadence, name, Math.min(score, maxScore), maxScore]
+        )
+        if (score / maxScore >= 0.8) {
+          const existing = await get('SELECT id FROM student_achievements WHERE student_id = $1 AND title = $2 LIMIT 1', [sid, title])
+          if (!existing) {
+            await query(
+              'INSERT INTO student_achievements (student_id, reward_type, title, description) VALUES ($1, $2, $3, $4)',
+              [sid, 'Personal Improvement Award', title, `Achieved ${score}/${maxScore} in ${name}!`]
+            )
+          }
+        }
+      })
+    } catch (err) {
+      console.error('[PG POST /plus/championship/attempt]', err.message)
+      return res.status(500).json({ error: 'Could not save championship progress.' })
+    }
+  } else {
+    db.prepare('INSERT INTO quiz_attempts (student_id, cadence, activity_name, score, max_score) VALUES (?, ?, ?, ?, ?)')
+      .run(sid, cadence, name, Math.min(score, maxScore), maxScore)
 
-  // Award personal improvement / milestone badge automatically
-  if (score / maxScore >= 0.8) {
-    db.prepare('INSERT OR IGNORE INTO student_achievements (student_id, reward_type, title, description) VALUES (?, ?, ?, ?)')
-      .run(sid, 'Personal Improvement Award', `${cadence} Star: ${name}`, `Achieved ${score}/${maxScore} in ${name}!`)
+    if (score / maxScore >= 0.8) {
+      db.prepare('INSERT OR IGNORE INTO student_achievements (student_id, reward_type, title, description) VALUES (?, ?, ?, ?)')
+        .run(sid, 'Personal Improvement Award', `${cadence} Star: ${name}`, `Achieved ${score}/${maxScore} in ${name}!`)
+    }
   }
   return res.status(201).json({ ok: true })
 })
@@ -632,7 +752,34 @@ router.patch('/content-hub/:id/status', requireRole('Admin', 'Teacher'), (req, r
 })
 
 // Section 10: Child Protection â€” Parental Consent, Data Access & Deletion Request
-router.get('/privacy/consent', requireRole('Parent'), requireParentMode, (req, res) => {
+router.get('/privacy/consent', requireRole('Parent'), requireParentMode, async (req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const sid = await resolveSidPg(req.user, req.query.student_id)
+      if (!sid) return res.status(403).json({ error: 'Valid linked child required.' })
+      const columns = await getPgParentalConsentColumns()
+      const timestampColumn = columns.has('updated_at') ? 'updated_at' : columns.has('consented_at') ? 'consented_at' : null
+      const timestampSelect = timestampColumn ? `, "${timestampColumn}"::text AS updated_at` : ', NULL::text AS updated_at'
+      const row = await pgGet(
+        `SELECT consent_ai_learning, consent_voice_transient${timestampSelect}
+         FROM parental_consents WHERE parent_user_id = $1 AND student_id = $2 ORDER BY id LIMIT 1`,
+        [req.user.id, sid]
+      )
+      return res.json({
+        consent: row || { consent_ai_learning: 1, consent_voice_transient: 0, updated_at: null },
+        guarantees: [
+          'No targeted advertising to children.',
+          'No public student profiles or public rankings.',
+          'No unrestricted public chat.',
+          'No voice recordings are stored on the server.',
+          'Only parent-linked accounts and assigned teachers can view child data.',
+        ],
+      })
+    } catch (err) {
+      console.error('[PG GET /plus/privacy/consent]', err.message)
+      return res.status(500).json({ error: 'Could not load parental consent settings.' })
+    }
+  }
   const sid = resolveSid(req.user, req.query.student_id)
   if (!sid) return res.status(403).json({ error: 'Valid linked child required.' })
   const row = db.prepare('SELECT consent_ai_learning, consent_voice_transient, updated_at FROM parental_consents WHERE parent_user_id = ? AND student_id = ?').get(req.user.id, sid)
@@ -648,11 +795,58 @@ router.get('/privacy/consent', requireRole('Parent'), requireParentMode, (req, r
   })
 })
 
-router.put('/privacy/consent', requireRole('Parent'), requireParentMode, (req, res) => {
-  const sid = resolveSid(req.user, req.body?.student_id)
+router.put('/privacy/consent', requireRole('Parent'), requireParentMode, async (req, res) => {
+  const sid = isPgConfigured()
+    ? await resolveSidPg(req.user, req.body?.student_id)
+    : resolveSid(req.user, req.body?.student_id)
   if (!sid) return res.status(403).json({ error: 'Valid linked child required.' })
-  const ai = req.body?.consent_ai_learning ? 1 : 0
-  const voice = req.body?.consent_voice_transient ? 1 : 0
+  const ai = Boolean(req.body?.consent_ai_learning)
+  const voice = Boolean(req.body?.consent_voice_transient)
+  if (isPgConfigured()) {
+    try {
+      const columns = await getPgParentalConsentColumns()
+      const typedValue = (value, type) => {
+        if (type === 'boolean') return value
+        if (['integer', 'smallint', 'bigint'].includes(type)) return value ? 1 : 0
+        throw new Error(`Unsupported parental consent type: ${type}`)
+      }
+      const consentValues = [
+        typedValue(ai, columns.get('consent_ai_learning')),
+        typedValue(voice, columns.get('consent_voice_transient')),
+      ]
+      const timestampColumn = columns.has('updated_at') ? 'updated_at' : columns.has('consented_at') ? 'consented_at' : null
+      const timestampType = timestampColumn ? columns.get(timestampColumn) : null
+      const timestampAssignment = timestampColumn
+        ? `, "${timestampColumn}" = ${timestampType === 'text' ? 'NOW()::text' : 'NOW()'}`
+        : ''
+      await pgTransaction(async ({ query, get }) => {
+        await query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [Number(req.user.id), sid])
+        const existing = await get(
+          'SELECT id FROM parental_consents WHERE parent_user_id = $1 AND student_id = $2 ORDER BY id LIMIT 1 FOR UPDATE',
+          [req.user.id, sid]
+        )
+        if (existing) {
+          await query(
+            `UPDATE parental_consents
+             SET consent_ai_learning = $1, consent_voice_transient = $2${timestampAssignment}
+             WHERE id = $3`,
+            [...consentValues, existing.id]
+          )
+        } else {
+          await query(
+            `INSERT INTO parental_consents (parent_user_id, student_id, consent_ai_learning, consent_voice_transient)
+             VALUES ($1, $2, $3, $4)`,
+            [req.user.id, sid, ...consentValues]
+          )
+        }
+      })
+      logAudit(req.user.id, 'PARENTAL_CONSENT_UPDATE', 'parental_consents', sid, `ai=${ai}, voice=${voice}`)
+      return res.json({ ok: true })
+    } catch (err) {
+      console.error('[PG PUT /plus/privacy/consent]', err.message)
+      return res.status(500).json({ error: 'Could not save parental consent settings.' })
+    }
+  }
   db.prepare(`
     INSERT INTO parental_consents (parent_user_id, student_id, consent_ai_learning, consent_voice_transient)
     VALUES (?, ?, ?, ?)
@@ -660,12 +854,35 @@ router.put('/privacy/consent', requireRole('Parent'), requireParentMode, (req, r
       consent_ai_learning = excluded.consent_ai_learning,
       consent_voice_transient = excluded.consent_voice_transient,
       updated_at = datetime('now')
-  `).run(req.user.id, sid, ai, voice)
+  `).run(req.user.id, sid, ai ? 1 : 0, voice ? 1 : 0)
   logAudit(req.user.id, 'PARENTAL_CONSENT_UPDATE', 'parental_consents', sid, `ai=${ai}, voice=${voice}`)
   return res.json({ ok: true })
 })
 
-router.get('/privacy/my-data', requireRole('Parent'), requireParentMode, (req, res) => {
+router.get('/privacy/my-data', requireRole('Parent'), requireParentMode, async (req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const sid = await resolveSidPg(req.user, req.query.student_id)
+      if (!sid) return res.status(403).json({ error: 'Valid linked child required.' })
+      const [student, progress, abacus, writing, aiHistory] = await Promise.all([
+        pgGet('SELECT id, reg_no, full_name, dob, admission_date, status FROM students WHERE id = $1', [sid]),
+        pgGet('SELECT maths_stars, gk_correct, updated_at FROM learning_progress WHERE student_id = $1', [sid]),
+        pgGet('SELECT COUNT(*)::int AS count FROM abacus_attempts WHERE student_id = $1', [sid]),
+        pgGet('SELECT COUNT(*)::int AS count FROM writing_submissions WHERE student_id = $1', [sid]),
+        pgGet('SELECT COUNT(*)::int AS count FROM ai_teacher_history WHERE student_id = $1', [sid]),
+      ])
+      return res.json({
+        student,
+        progress,
+        abacus_attempts: abacus?.count || 0,
+        writing_submissions: writing?.count || 0,
+        ai_history_count: aiHistory?.count || 0,
+      })
+    } catch (err) {
+      console.error('[PG GET /plus/privacy/my-data]', err.message)
+      return res.status(500).json({ error: 'Could not load the child data summary.' })
+    }
+  }
   const sid = resolveSid(req.user, req.query.student_id)
   if (!sid) return res.status(403).json({ error: 'Valid linked child required.' })
   return res.json({
@@ -677,8 +894,10 @@ router.get('/privacy/my-data', requireRole('Parent'), requireParentMode, (req, r
   })
 })
 
-router.post('/privacy/deletion-request', requireRole('Parent'), requireParentMode, (req, res) => {
-  const sid = resolveSid(req.user, req.body?.student_id)
+router.post('/privacy/deletion-request', requireRole('Parent'), requireParentMode, async (req, res) => {
+  const sid = isPgConfigured()
+    ? await resolveSidPg(req.user, req.body?.student_id)
+    : resolveSid(req.user, req.body?.student_id)
   if (!sid) return res.status(403).json({ error: 'Valid linked child required.' })
   const reason = String(req.body?.reason || '').trim().slice(0, 300)
   logAudit(req.user.id, 'DATA_DELETION_REQUEST', 'students', sid, reason || 'Parent requested review/deletion')
