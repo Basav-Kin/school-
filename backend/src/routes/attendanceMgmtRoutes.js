@@ -107,6 +107,12 @@ function mapUiStatusToDb(uiStatus) {
 const router = Router()
 router.use(requireAuth)
 
+function asyncHandler(handler) {
+  return (req, res, next) => {
+    Promise.resolve(handler(req, res, next)).catch(next)
+  }
+}
+
 // Student-wise full attendance profile (strictly scoped: Admin/Teacher OR student's own Parent ONLY!)
 router.get('/student-profile/:studentId', async (req, res) => {
   const sid = Number(req.params.studentId)
@@ -350,7 +356,7 @@ router.post('/warnings/:id/acknowledge', async (req, res) => {
 router.use(requireRole('Admin', 'Teacher'))
 
 // Monthly Attendance Calendar / Register Grid (colour-coded by status + holidays)
-router.get('/calendar-grid', (req, res) => {
+router.get('/calendar-grid', asyncHandler(async (req, res) => {
   const month = /^\d{4}-\d{2}$/.test(String(req.query.month || '')) ? String(req.query.month) : new Date().toISOString().slice(0, 7)
   const divisionId = req.query.division_id ? Number(req.query.division_id) : null
   const studentId = req.query.student_id ? Number(req.query.student_id) : null
@@ -362,14 +368,24 @@ router.get('/calendar-grid', (req, res) => {
   const firstDate = `${month}-01`
   const lastDate = `${month}-${String(totalDays).padStart(2, '0')}`
 
-  const holidays = db.prepare(`
-    SELECT title, event_date, COALESCE(NULLIF(end_date, ''), event_date) AS end_date
-    FROM school_events
-    WHERE event_type = 'Holiday'
-      AND COALESCE(status, 'Published') = 'Published'
-      AND event_date <= ?
-      AND COALESCE(NULLIF(end_date, ''), event_date) >= ?
-  `).all(lastDate, firstDate)
+  const holidays = isPgConfigured()
+    ? await pgAll(`
+      SELECT title, to_char(event_date::date, 'YYYY-MM-DD') AS event_date,
+             to_char(COALESCE(NULLIF(end_date::text, ''), event_date::text)::date, 'YYYY-MM-DD') AS end_date
+      FROM school_events
+      WHERE event_type = 'Holiday'
+        AND COALESCE(status, 'Published') = 'Published'
+        AND event_date::date <= $1::date
+        AND COALESCE(NULLIF(end_date::text, ''), event_date::text)::date >= $2::date
+    `, [lastDate, firstDate])
+    : db.prepare(`
+      SELECT title, event_date, COALESCE(NULLIF(end_date, ''), event_date) AS end_date
+      FROM school_events
+      WHERE event_type = 'Holiday'
+        AND COALESCE(status, 'Published') = 'Published'
+        AND event_date <= ?
+        AND COALESCE(NULLIF(end_date, ''), event_date) >= ?
+    `).all(lastDate, firstDate)
 
   const holidayMap = {}
   for (const h of holidays) {
@@ -396,46 +412,82 @@ router.get('/calendar-grid', (req, res) => {
     })
   }
 
-  const params = []
-  let where = "WHERE s.status = 'Active'"
-  if (req.user.role === 'Teacher') {
-    const allowedDivs = getTeacherDivisionIds(req.user.id)
-    if (allowedDivs.length === 0) return res.json({ month, working_days_count: workingDaysCount, avg_pct: 0, holidays: holidayMap, days, rows: [] })
-    where += ` AND se.division_id IN (${allowedDivs.map(() => '?').join(',')})`
-    params.push(...allowedDivs)
+  let students
+  if (isPgConfigured()) {
+    const params = []
+    let where = "WHERE s.status = 'Active'"
+    if (req.user.role === 'Teacher') {
+      const allowedDivs = await getTeacherDivisionIdsPg(req.user.id)
+      if (allowedDivs.length === 0) return res.json({ month, working_days_count: workingDaysCount, avg_pct: 0, holidays: holidayMap, days, rows: [] })
+      params.push(allowedDivs)
+      where += ` AND se.division_id = ANY($${params.length}::bigint[])`
+    }
+    if (divisionId) {
+      params.push(divisionId)
+      where += ` AND se.division_id = $${params.length}`
+    }
+    if (studentId) {
+      params.push(studentId)
+      where += ` AND s.id = $${params.length}`
+    }
+    students = await pgAll(`
+      SELECT s.id AS student_id, s.full_name, s.reg_no, COALESCE(se.roll_no, s.id) AS roll_no,
+             se.division_id, st.label || '-' || d.name AS class_label
+      FROM students s
+      JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+      JOIN divisions d ON d.id = se.division_id
+      JOIN standards st ON st.id = d.standard_id
+      ${where}
+      ORDER BY st.std_number, d.name, se.roll_no, s.full_name
+    `, params)
+  } else {
+    const params = []
+    let where = "WHERE s.status = 'Active'"
+    if (req.user.role === 'Teacher') {
+      const allowedDivs = getTeacherDivisionIds(req.user.id)
+      if (allowedDivs.length === 0) return res.json({ month, working_days_count: workingDaysCount, avg_pct: 0, holidays: holidayMap, days, rows: [] })
+      where += ` AND se.division_id IN (${allowedDivs.map(() => '?').join(',')})`
+      params.push(...allowedDivs)
+    }
+    if (divisionId) {
+      where += ' AND se.division_id = ?'
+      params.push(divisionId)
+    }
+    if (studentId) {
+      where += ' AND s.id = ?'
+      params.push(studentId)
+    }
+    students = db.prepare(`
+      SELECT s.id AS student_id, s.full_name, s.reg_no, COALESCE(se.roll_no, s.id) AS roll_no,
+             se.division_id, st.label || '-' || d.name AS class_label
+      FROM students s
+      JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+      JOIN divisions d ON d.id = se.division_id
+      JOIN standards st ON st.id = d.standard_id
+      ${where}
+      ORDER BY st.std_number, d.name, se.roll_no, s.full_name
+    `).all(...params)
   }
-  if (divisionId) {
-    where += ' AND se.division_id = ?'
-    params.push(divisionId)
-  }
-  if (studentId) {
-    where += ' AND s.id = ?'
-    params.push(studentId)
-  }
-
-  let students = db.prepare(`
-    SELECT s.id AS student_id, s.full_name, s.reg_no, COALESCE(se.roll_no, s.id) AS roll_no,
-           se.division_id, st.label || '-' || d.name AS class_label
-    FROM students s
-    JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
-    JOIN divisions d ON d.id = se.division_id
-    JOIN standards st ON st.id = d.standard_id
-    ${where}
-    ORDER BY st.std_number, d.name, se.roll_no, s.full_name
-  `).all(...params)
 
   if (search) {
     students = students.filter((s) =>
-      s.full_name.toLowerCase().includes(search) || s.reg_no.toLowerCase().includes(search)
+      s.full_name.toLowerCase().includes(search) || String(s.reg_no || '').toLowerCase().includes(search)
     )
   }
 
-  const attRows = db.prepare(`
-    SELECT a.student_id, a.date, ast.name AS status
-    FROM attendance a
-    JOIN attendance_statuses ast ON ast.id = a.status_id
-    WHERE a.date BETWEEN ? AND ?
-  `).all(firstDate, lastDate)
+  const attRows = isPgConfigured()
+    ? await pgAll(`
+      SELECT a.student_id, to_char(a.date::date, 'YYYY-MM-DD') AS date, ast.name AS status
+      FROM attendance a
+      JOIN attendance_statuses ast ON ast.id = a.status_id
+      WHERE a.date::date BETWEEN $1::date AND $2::date
+    `, [firstDate, lastDate])
+    : db.prepare(`
+      SELECT a.student_id, a.date, ast.name AS status
+      FROM attendance a
+      JOIN attendance_statuses ast ON ast.id = a.status_id
+      WHERE a.date BETWEEN ? AND ?
+    `).all(firstDate, lastDate)
 
   const cellMap = new Map()
   for (const r of attRows) {
@@ -492,7 +544,7 @@ router.get('/calendar-grid', (req, res) => {
     days,
     rows,
   })
-})
+}))
 
 // Single-date detail when clicking any date in the Attendance Calendar
 router.get('/calendar-day', (req, res) => {
@@ -539,7 +591,129 @@ router.get('/calendar-day', (req, res) => {
 })
 
 // Low Attendance Monitoring (with parent contact, absence history, & warning tracking)
-router.get('/low-attendance', (req, res) => {
+router.get('/low-attendance', asyncHandler(async (req, res) => {
+  if (isPgConfigured()) {
+    const settingRows = await pgAll('SELECT key, value FROM attendance_settings')
+    const settings = Object.fromEntries(settingRows.map((row) => [row.key, row.value]))
+    const defaultThreshold = Number(settings.low_attendance_threshold || 75)
+    const threshold = req.query.threshold !== undefined && req.query.threshold !== ''
+      ? Math.max(1, Math.min(100, Number(req.query.threshold)))
+      : defaultThreshold
+    const standardId = req.query.standard_id ? Number(req.query.standard_id) : null
+    const divisionId = req.query.division_id ? Number(req.query.division_id) : null
+    const params = []
+    let where = "WHERE s.status = 'Active'"
+    if (req.user.role === 'Teacher') {
+      const allowedDivs = await getTeacherDivisionIdsPg(req.user.id)
+      if (allowedDivs.length === 0) return res.json({ threshold, default_threshold: defaultThreshold, students: [] })
+      params.push(allowedDivs)
+      where += ` AND se.division_id = ANY($${params.length}::bigint[])`
+    }
+    if (standardId) {
+      params.push(standardId)
+      where += ` AND st.id = $${params.length}`
+    }
+    if (divisionId) {
+      params.push(divisionId)
+      where += ` AND d.id = $${params.length}`
+    }
+
+    const students = await pgAll(`
+      SELECT s.id, s.full_name, s.reg_no, s.emergency_contact,
+             st.id AS standard_id, st.label AS standard_label,
+             d.id AS division_id, d.name AS division_name,
+             st.label || '-' || d.name AS class_label,
+             parent.parent_user_id, parent.parent_name, parent.parent_email, parent.parent_phone,
+             stats.working_days, stats.present_days, stats.absent_days, stats.leave_days
+      FROM students s
+      LEFT JOIN LATERAL (
+        SELECT division_id, roll_no
+        FROM student_enrollments
+        WHERE student_id = s.id AND status = 'Active'
+        ORDER BY id DESC
+        LIMIT 1
+      ) se ON TRUE
+      LEFT JOIN divisions d ON d.id = se.division_id
+      LEFT JOIN standards st ON st.id = d.standard_id
+      LEFT JOIN LATERAL (
+        SELECT pu.id AS parent_user_id, pu.full_name AS parent_name,
+               pu.email AS parent_email, pu.phone AS parent_phone
+        FROM parent_students ps
+        JOIN users pu ON pu.id = ps.parent_user_id
+        WHERE ps.student_id = s.id
+        ORDER BY pu.id
+        LIMIT 1
+      ) parent ON TRUE
+      LEFT JOIN LATERAL (
+        SELECT
+          COUNT(a.id) FILTER (WHERE ast.name IN ('Present', 'Absent', 'Late', 'Half-day'))::int AS working_days,
+          COUNT(a.id) FILTER (WHERE ast.name IN ('Present', 'Late', 'Half-day'))::int AS present_days,
+          COUNT(a.id) FILTER (WHERE ast.name = 'Absent')::int AS absent_days,
+          COUNT(a.id) FILTER (WHERE ast.name = 'Approved Leave')::int AS leave_days
+        FROM attendance a
+        LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+        WHERE a.student_id = s.id
+      ) stats ON TRUE
+      ${where}
+      ORDER BY st.std_number, d.name, s.full_name
+    `, params)
+    const out = students
+      .map((student) => {
+        const workingDays = Number(student.working_days || 0)
+        const presentDays = Number(student.present_days || 0)
+        return {
+          ...student,
+          working_days: workingDays,
+          present_days: presentDays,
+          absent_days: Number(student.absent_days || 0),
+          leave_days: Number(student.leave_days || 0),
+          pct: workingDays > 0 ? Math.round((presentDays / workingDays) * 100) : 100,
+        }
+      })
+      .filter((student) => student.working_days > 0 && student.pct < threshold)
+    if (out.length === 0) return res.json({ threshold, default_threshold: defaultThreshold, students: [] })
+
+    const studentIds = out.map((student) => student.id)
+    const [absenceRows, warningRows] = await Promise.all([
+      pgAll(`
+        SELECT student_id, date, remarks
+        FROM (
+          SELECT a.student_id, to_char(a.date::date, 'YYYY-MM-DD') AS date,
+                 COALESCE(a.remarks, '') AS remarks,
+                 ROW_NUMBER() OVER (PARTITION BY a.student_id ORDER BY a.date DESC, a.id DESC) AS row_num
+          FROM attendance a
+          JOIN attendance_statuses ast ON ast.id = a.status_id
+          WHERE a.student_id = ANY($1::bigint[]) AND ast.name = 'Absent'
+        ) recent_absences
+        WHERE row_num <= 10
+        ORDER BY student_id, date DESC
+      `, [studentIds]),
+      pgAll(`
+        SELECT DISTINCT ON (student_id) student_id, id, sent_at, acknowledged,
+               acknowledged_at, attendance_pct, threshold_pct
+        FROM low_attendance_warnings
+        WHERE student_id = ANY($1::bigint[])
+        ORDER BY student_id, id DESC
+      `, [studentIds]),
+    ])
+    const absencesByStudent = new Map()
+    for (const absence of absenceRows) {
+      const key = String(absence.student_id)
+      if (!absencesByStudent.has(key)) absencesByStudent.set(key, [])
+      absencesByStudent.get(key).push({ date: absence.date, remarks: absence.remarks })
+    }
+    const warningsByStudent = new Map(warningRows.map((warning) => [String(warning.student_id), warning]))
+    return res.json({
+      threshold,
+      default_threshold: defaultThreshold,
+      students: out.map((student) => ({
+        ...student,
+        absence_history: absencesByStudent.get(String(student.id)) || [],
+        latest_warning: warningsByStudent.get(String(student.id)) || null,
+      })),
+    })
+  }
+
   const settings = getSettingsMap()
   const defaultThreshold = Number(settings.low_attendance_threshold || 75)
   const threshold = req.query.threshold !== undefined && req.query.threshold !== ''
@@ -611,7 +785,7 @@ router.get('/low-attendance', (req, res) => {
   }
 
   return res.json({ threshold, default_threshold: defaultThreshold, students: out })
-})
+}))
 
 // Generate & send supportive low-attendance warning notice to parent
 router.post('/warnings', async (req, res) => {
