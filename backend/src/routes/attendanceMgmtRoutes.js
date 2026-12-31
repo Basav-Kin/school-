@@ -737,13 +737,197 @@ router.get('/warnings', async (req, res) => {
 })
 
 // 8 Structured Attendance Reports (with School Name, Academic Year, Generation Date)
-router.get('/reports-data', (req, res) => {
+router.get('/reports-data', async (req, res) => {
   const type = String(req.query.type || 'daily').trim()
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : new Date().toISOString().slice(0, 10)
   const month = /^\d{4}-\d{2}$/.test(String(req.query.month || '')) ? String(req.query.month) : date.slice(0, 7)
   const standardId = req.query.standard_id ? Number(req.query.standard_id) : null
   const divisionId = req.query.division_id ? Number(req.query.division_id) : null
   const studentId = req.query.student_id ? Number(req.query.student_id) : null
+  if (isPgConfigured()) {
+    try {
+      const [settingRows, activeYearRow] = await Promise.all([
+        pgAll('SELECT key, value FROM attendance_settings'),
+        pgGet("SELECT name FROM academic_years WHERE is_active::text IN ('1', 'true') ORDER BY id DESC LIMIT 1"),
+      ])
+      const settings = Object.fromEntries(settingRows.map((row) => [row.key, row.value]))
+      const threshold = Number(settings.low_attendance_threshold || 75)
+      const activeYear = activeYearRow?.name || '2026-27'
+      const classWhere = (offset = 0) => {
+        const conditions = ["s.status = 'Active'"]
+        const params = []
+        if (standardId) {
+          params.push(standardId)
+          conditions.push(`st.id = $${offset + params.length}`)
+        }
+        if (divisionId) {
+          params.push(divisionId)
+          conditions.push(`d.id = $${offset + params.length}`)
+        }
+        return { sql: `WHERE ${conditions.join(' AND ')}`, params }
+      }
+      const percentageRows = (rows) => rows.map((row) => {
+        const present = Number(row.p || 0)
+        const absent = Number(row.ab || 0)
+        const effective = present + Number(row.l || 0) + Number(row.hd || 0)
+        const counted = effective + absent
+        return { ...row, pct: counted ? Math.round((effective / counted) * 100) : 0 }
+      })
+
+      let title = 'Daily Attendance Report'
+      let headers = []
+      let rows = []
+      if (type === 'daily') {
+        const filter = classWhere(1)
+        title = `Daily Attendance Report (${date})`
+        headers = ['Reg No', 'Student', 'Class', 'Status', 'Remarks']
+        const data = await pgAll(`
+          SELECT s.reg_no, s.full_name, st.label || '-' || d.name AS class_label,
+                 COALESCE(ast.name, 'Unmarked') AS status, COALESCE(a.remarks, '') AS remarks
+          FROM students s
+          JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+          JOIN divisions d ON d.id = se.division_id
+          JOIN standards st ON st.id = d.standard_id
+          LEFT JOIN attendance a ON a.student_id = s.id AND a.date::date = $1::date
+          LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+          ${filter.sql}
+          ORDER BY st.std_number, d.name, s.full_name
+        `, [date, ...filter.params])
+        rows = data.map((row) => [row.reg_no, row.full_name, row.class_label, row.status, row.remarks])
+      } else if (type === 'monthly' || type === 'annual') {
+        const isMonthly = type === 'monthly'
+        const filter = classWhere(isMonthly ? 1 : 0)
+        const attendanceJoin = isMonthly
+          ? `AND a.date::date >= $1::date AND a.date::date < ($1::date + INTERVAL '1 month')`
+          : ''
+        const params = isMonthly ? [`${month}-01`, ...filter.params] : filter.params
+        title = isMonthly ? `Monthly Attendance Report (${month})` : `Annual Attendance Summary (${activeYear})`
+        headers = ['Reg No', 'Student', 'Class', 'Present', 'Absent', 'Late', 'Half Day', 'Approved Leave', isMonthly ? 'Attendance %' : 'Annual %']
+        const data = await pgAll(`
+          SELECT s.reg_no, s.full_name, st.label || '-' || d.name AS class_label,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Present')::int AS p,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Absent')::int AS ab,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Late')::int AS l,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Half-day')::int AS hd,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Approved Leave')::int AS lv
+          FROM students s
+          JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+          JOIN divisions d ON d.id = se.division_id
+          JOIN standards st ON st.id = d.standard_id
+          LEFT JOIN attendance a ON a.student_id = s.id ${attendanceJoin}
+          LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+          ${filter.sql}
+          GROUP BY s.id, st.label, d.name, st.std_number
+          ORDER BY st.std_number, d.name, s.full_name
+        `, params)
+        rows = data.map((row) => {
+          const p = Number(row.p || 0)
+          const ab = Number(row.ab || 0)
+          const late = Number(row.l || 0)
+          const halfDay = Number(row.hd || 0)
+          const effective = p + late + halfDay
+          const counted = effective + ab
+          return [row.reg_no, row.full_name, row.class_label, p, ab, late, halfDay, Number(row.lv || 0), `${counted ? Math.round((effective / counted) * 100) : 0}%`]
+        })
+      } else if (type === 'class') {
+        title = `Class-wise Attendance Report (${month})`
+        headers = ['Class / Division', 'Enrolled', 'Present Records', 'Absent Records', 'Approved Leaves', 'Attendance %']
+        const data = await pgAll(`
+          SELECT st.label || '-' || d.name AS class_label,
+                 (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = d.id AND se.status = 'Active') AS enrolled,
+                 COUNT(a.id) FILTER (WHERE ast.name IN ('Present', 'Late', 'Half-day'))::int AS p,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Absent')::int AS ab,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Approved Leave')::int AS lv
+          FROM divisions d
+          JOIN standards st ON st.id = d.standard_id
+          LEFT JOIN attendance a ON a.division_id = d.id
+            AND a.date::date >= $1::date AND a.date::date < ($1::date + INTERVAL '1 month')
+          LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+          GROUP BY d.id, st.label, st.std_number, d.name
+          ORDER BY st.std_number, d.name
+        `, [`${month}-01`])
+        rows = data.map((row) => {
+          const present = Number(row.p || 0)
+          const absent = Number(row.ab || 0)
+          const counted = present + absent
+          return [row.class_label, Number(row.enrolled), present, absent, Number(row.lv || 0), `${counted ? Math.round((present / counted) * 100) : 0}%`]
+        })
+      } else if (type === 'student') {
+        title = 'Individual Student Attendance Report'
+        headers = ['Date', 'Student', 'Class', 'Status', 'Remarks']
+        const params = []
+        const studentFilter = studentId ? `WHERE a.student_id = $${params.push(studentId)}` : ''
+        const data = await pgAll(`
+          SELECT to_char(a.date::date, 'YYYY-MM-DD') AS date, s.full_name,
+                 st.label || '-' || d.name AS class_label,
+                 ast.name AS status, COALESCE(a.remarks, '') AS remarks
+          FROM attendance a
+          JOIN students s ON s.id = a.student_id
+          JOIN divisions d ON d.id = a.division_id
+          JOIN standards st ON st.id = d.standard_id
+          JOIN attendance_statuses ast ON ast.id = a.status_id
+          ${studentFilter}
+          ORDER BY a.date DESC
+          LIMIT 200
+        `, params)
+        rows = data.map((row) => [row.date, row.full_name, row.class_label, row.status, row.remarks])
+      } else if (type === 'absent' || type === 'late') {
+        const status = type === 'absent' ? 'Absent' : 'Late'
+        title = type === 'absent' ? `Absent Students Report (${date})` : `Late Arrival Report (${month})`
+        headers = type === 'absent' ? ['Date', 'Reg No', 'Student', 'Class', 'Remarks'] : ['Date', 'Reg No', 'Student', 'Class', 'Remarks']
+        const data = await pgAll(`
+          SELECT to_char(a.date::date, 'YYYY-MM-DD') AS date, s.reg_no, s.full_name,
+                 st.label || '-' || d.name AS class_label, COALESCE(a.remarks, '') AS remarks
+          FROM attendance a
+          JOIN students s ON s.id = a.student_id
+          JOIN divisions d ON d.id = a.division_id
+          JOIN standards st ON st.id = d.standard_id
+          JOIN attendance_statuses ast ON ast.id = a.status_id
+          WHERE ast.name = $1
+            AND a.date::date >= $2::date AND a.date::date < ($2::date + INTERVAL '1 month')
+          ORDER BY a.date DESC, st.std_number, d.name, s.full_name
+        `, [status, `${month}-01`])
+        rows = data.map((row) => [row.date, row.reg_no, row.full_name, row.class_label, row.remarks])
+      } else if (type === 'low') {
+        title = `Low Attendance Report (Below ${threshold}%)`
+        headers = ['Reg No', 'Student', 'Class', 'Parent Contact', 'Present', 'Absent', 'Attendance %']
+        const filter = classWhere()
+        const data = await pgAll(`
+          SELECT s.reg_no, s.full_name, st.label || '-' || d.name AS class_label,
+                 COALESCE(pu.phone, pu.email, s.emergency_contact, '—') AS contact,
+                 COUNT(a.id) FILTER (WHERE ast.name IN ('Present', 'Late', 'Half-day'))::int AS p,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Absent')::int AS ab
+          FROM students s
+          JOIN student_enrollments se ON se.student_id = s.id AND se.status = 'Active'
+          JOIN divisions d ON d.id = se.division_id
+          JOIN standards st ON st.id = d.standard_id
+          LEFT JOIN parent_students ps ON ps.student_id = s.id
+          LEFT JOIN users pu ON pu.id = ps.parent_user_id
+          LEFT JOIN attendance a ON a.student_id = s.id
+          LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+          ${filter.sql}
+          GROUP BY s.id, st.label, d.name, st.std_number, pu.phone, pu.email
+        `, filter.params)
+        rows = percentageRows(data)
+          .filter((row) => Number(row.p) + Number(row.ab) > 0 && row.pct < threshold)
+          .map((row) => [row.reg_no, row.full_name, row.class_label, row.contact, Number(row.p), Number(row.ab), `${row.pct}%`])
+      }
+
+      return res.json({
+        type,
+        title,
+        school_name: 'School ERP',
+        academic_year: activeYear,
+        generated_at: new Date().toISOString().replace('T', ' ').slice(0, 19),
+        headers,
+        rows,
+      })
+    } catch (err) {
+      console.warn('[PG /attendance-mgmt/reports-data]', err.message)
+      return res.status(500).json({ error: 'Could not generate attendance report.' })
+    }
+  }
+
   const settings = getSettingsMap()
   const threshold = Number(settings.low_attendance_threshold || 75)
 
