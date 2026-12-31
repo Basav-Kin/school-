@@ -1017,10 +1017,170 @@ router.get('/meta', async (_req, res) => {
 })
 
 // Overview KPIs + Today's Status + Absent/Late/Half-Day + Class Breakdown + Pending Classes
-router.get('/overview', (req, res) => {
+router.get('/overview', async (req, res) => {
   const date = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || ''))
     ? String(req.query.date)
     : new Date().toISOString().slice(0, 10)
+  if (isPgConfigured()) {
+    try {
+      const [settingRows, holiday, totalRow, dayRows, studentStatsRaw, allDivsRaw, recentSubmissions, pendingCorrectionsList, pendingLeavesList, pendingRow] = await Promise.all([
+        pgAll('SELECT key, value FROM attendance_settings'),
+        pgGet(`
+          SELECT title FROM school_events
+          WHERE event_type = 'Holiday'
+            AND COALESCE(status, 'Published') = 'Published'
+            AND event_date::date <= $1::date
+            AND COALESCE(NULLIF(end_date::text, ''), event_date::text)::date >= $1::date
+          LIMIT 1
+        `, [date]),
+        pgGet("SELECT COUNT(*)::int AS count FROM students WHERE status = 'Active'"),
+        pgAll(`
+          SELECT a.id, a.student_id, a.division_id, to_char(a.date::date, 'YYYY-MM-DD') AS date,
+                 s.full_name AS student_name, s.reg_no,
+                 st.label AS standard_label, d.name AS division_name,
+                 ast.name AS status_name
+          FROM attendance a
+          JOIN students s ON s.id = a.student_id
+          JOIN attendance_statuses ast ON ast.id = a.status_id
+          JOIN divisions d ON d.id = a.division_id
+          JOIN standards st ON st.id = d.standard_id
+          WHERE a.date::date = $1::date
+          ORDER BY st.std_number, d.name, s.full_name
+        `, [date]),
+        pgAll(`
+          SELECT s.id, s.full_name, s.reg_no,
+                 st.id AS standard_id, st.label AS standard_label,
+                 d.id AS division_id, d.name AS division_name,
+                 COUNT(a.id)::int AS total_days,
+                 COUNT(a.id) FILTER (WHERE ast.name IN ('Present', 'Late', 'Half-day'))::int AS present_days,
+                 COUNT(a.id) FILTER (WHERE ast.name = 'Absent')::int AS absent_days
+          FROM students s
+          LEFT JOIN LATERAL (
+            SELECT division_id
+            FROM student_enrollments
+            WHERE student_id = s.id AND status = 'Active'
+            ORDER BY id DESC
+            LIMIT 1
+          ) se ON TRUE
+          LEFT JOIN divisions d ON d.id = se.division_id
+          LEFT JOIN standards st ON st.id = d.standard_id
+          LEFT JOIN attendance a ON a.student_id = s.id
+          LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+          WHERE s.status = 'Active'
+          GROUP BY s.id, st.id, st.label, d.id, d.name, st.std_number
+          ORDER BY st.std_number, d.name, s.full_name
+        `),
+        pgAll(`
+          SELECT d.id, st.label || '-' || d.name AS class_label,
+                 (SELECT COUNT(*)::int FROM student_enrollments se WHERE se.division_id = d.id AND se.status = 'Active') AS student_count,
+                 (SELECT COUNT(*)::int FROM attendance a WHERE a.division_id = d.id AND a.date::date = $1::date) AS marked_count,
+                 (SELECT COUNT(*)::int FROM attendance a JOIN attendance_statuses ast ON ast.id = a.status_id
+                  WHERE a.division_id = d.id AND a.date::date = $1::date AND ast.name IN ('Present', 'Late', 'Half-day')) AS present_count
+          FROM divisions d JOIN standards st ON st.id = d.standard_id
+          ORDER BY st.std_number, d.name
+        `, [date]),
+        pgAll(`
+          SELECT to_char(a.date::date, 'YYYY-MM-DD') AS date,
+                 st.label || '-' || d.name AS class_label,
+                 u.full_name AS submitted_by_name,
+                 MAX(NULLIF(a.submitted_at::text, '')) AS submitted_at,
+                 COUNT(*)::int AS student_count
+          FROM attendance a
+          JOIN divisions d ON d.id = a.division_id
+          JOIN standards st ON st.id = d.standard_id
+          LEFT JOIN users u ON u.id = a.marked_by
+          GROUP BY a.date::date, a.division_id, st.label, d.name, u.full_name
+          ORDER BY a.date::date DESC, MAX(a.id) DESC
+          LIMIT 6
+        `),
+        pgAll(`
+          SELECT c.id, s.full_name AS student_name, to_char(a.date::date, 'YYYY-MM-DD') AS date,
+                 req.name AS requested_status, c.reason
+          FROM attendance_corrections c
+          JOIN attendance a ON a.id = c.attendance_id
+          JOIN students s ON s.id = a.student_id
+          JOIN attendance_statuses req ON req.id = c.requested_status_id
+          WHERE c.status = 'Pending'
+          ORDER BY c.id DESC
+          LIMIT 5
+        `),
+        pgAll(`
+          SELECT l.id, s.full_name AS student_name, l.leave_date, l.end_date, l.reason
+          FROM student_leaves l JOIN students s ON s.id = l.student_id
+          WHERE l.status = 'Pending'
+          ORDER BY l.id DESC
+          LIMIT 5
+        `),
+        pgGet(`
+          SELECT
+            (SELECT COUNT(*)::int FROM attendance_corrections WHERE status = 'Pending') AS pending_corrections,
+            (SELECT COUNT(*)::int FROM student_leaves WHERE status = 'Pending') AS pending_leaves
+        `),
+      ])
+      const settings = Object.fromEntries(settingRows.map((row) => [row.key, row.value]))
+      const lowThreshold = Number(settings.low_attendance_threshold || 75)
+      const defThreshold = Number(settings.defaulter_threshold || 60)
+      const counts = { present: 0, absent: 0, late: 0, half_day: 0, on_leave: 0 }
+      for (const row of dayRows) {
+        if (row.status_name === 'Present') counts.present += 1
+        else if (row.status_name === 'Absent') counts.absent += 1
+        else if (row.status_name === 'Late') counts.late += 1
+        else if (row.status_name === 'Half-day') counts.half_day += 1
+        else if (row.status_name === 'Approved Leave') counts.on_leave += 1
+      }
+      const studentStats = studentStatsRaw.map((row) => ({
+        ...row,
+        pct: Number(row.total_days) > 0 ? Math.round((Number(row.present_days) / Number(row.total_days)) * 100) : 0,
+      }))
+      const lowAttendance = studentStats.filter((student) => Number(student.total_days) > 0 && student.pct < lowThreshold)
+      const defaulters = studentStats.filter((student) => Number(student.total_days) > 0 && student.pct < defThreshold)
+      const allDivs = allDivsRaw.map((division) => ({
+        ...division,
+        pct: Number(division.marked_count) > 0 ? Math.round((Number(division.present_count) / Number(division.marked_count)) * 100) : 0,
+      }))
+      const pendingClasses = allDivs.filter((division) => Number(division.student_count) > 0 && Number(division.marked_count) < Number(division.student_count))
+      const lowClasses = allDivs.filter((division) => Number(division.marked_count) > 0 && division.pct < lowThreshold)
+      const effectivePresent = counts.present + counts.late + counts.half_day
+      const totalStudents = Number(totalRow.count)
+
+      return res.json({
+        date,
+        is_holiday: Boolean(holiday),
+        holiday_title: holiday?.title || null,
+        kpis: {
+          total_students: totalStudents,
+          present: counts.present,
+          absent: counts.absent,
+          late: counts.late,
+          half_day: counts.half_day,
+          on_leave: counts.on_leave,
+          marked_total: dayRows.length,
+          not_marked: Math.max(0, totalStudents - dayRows.length),
+          attendance_pct: totalStudents > 0 ? Math.round((effectivePresent / totalStudents) * 100) : 0,
+          pending_corrections: Number(pendingRow.pending_corrections),
+          pending_leaves: Number(pendingRow.pending_leaves),
+          low_attendance_count: lowAttendance.length,
+          defaulters_count: defaulters.length,
+        },
+        absent_list: dayRows.filter((row) => row.status_name === 'Absent'),
+        late_list: dayRows.filter((row) => row.status_name === 'Late'),
+        half_day_list: dayRows.filter((row) => row.status_name === 'Half-day'),
+        student_stats: studentStats,
+        low_attendance: lowAttendance,
+        defaulters,
+        pending_classes: pendingClasses,
+        low_classes: lowClasses,
+        recent_submissions: recentSubmissions,
+        pending_corrections_list: pendingCorrectionsList,
+        pending_leaves_list: pendingLeavesList,
+        class_breakdown: allDivs,
+      })
+    } catch (err) {
+      console.warn('[PG /attendance-mgmt/overview]', err.message)
+      return res.status(500).json({ error: 'Could not load attendance overview.' })
+    }
+  }
+
   const settings = getSettingsMap()
   const lowThreshold = Number(settings.low_attendance_threshold || 75)
   const defThreshold = Number(settings.defaulter_threshold || 60)
@@ -1354,8 +1514,69 @@ router.post('/bulk', async (req, res) => {
 })
 
 // Reports (standard-wise, division-wise, class comparison, daily/monthly/annual)
-router.get('/reports', (req, res) => {
+router.get('/reports', async (req, res) => {
   const month = /^\d{4}-\d{2}$/.test(String(req.query.month || '')) ? String(req.query.month) : new Date().toISOString().slice(0, 7)
+  if (isPgConfigured()) {
+    try {
+      const monthStart = `${month}-01`
+      const [byStandardRaw, byDivisionRaw, monthlyTrendRaw, divisions] = await Promise.all([
+        pgAll(`
+          SELECT st.label AS name,
+                 COUNT(a.id)::int AS total_records,
+                 COUNT(a.id) FILTER (WHERE ast.name IN ('Present', 'Late', 'Half-day'))::int AS present_records
+          FROM standards st
+          LEFT JOIN divisions d ON d.standard_id = st.id
+          LEFT JOIN attendance a ON a.division_id = d.id
+            AND a.date::date >= $1::date AND a.date::date < ($1::date + INTERVAL '1 month')
+          LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+          GROUP BY st.id, st.label, st.std_number
+          ORDER BY st.std_number
+        `, [monthStart]),
+        pgAll(`
+          SELECT st.label || '-' || d.name AS name,
+                 COUNT(a.id)::int AS total_records,
+                 COUNT(a.id) FILTER (WHERE ast.name IN ('Present', 'Late', 'Half-day'))::int AS present_records
+          FROM divisions d JOIN standards st ON st.id = d.standard_id
+          LEFT JOIN attendance a ON a.division_id = d.id
+            AND a.date::date >= $1::date AND a.date::date < ($1::date + INTERVAL '1 month')
+          LEFT JOIN attendance_statuses ast ON ast.id = a.status_id
+          GROUP BY d.id, st.label, st.std_number, d.name
+          ORDER BY st.std_number, d.name
+        `, [monthStart]),
+        pgAll(`
+          SELECT to_char(date_trunc('month', a.date::date), 'YYYY-MM') AS period,
+                 COUNT(*)::int AS total_records,
+                 COUNT(*) FILTER (WHERE ast.name IN ('Present', 'Late', 'Half-day'))::int AS present_records
+          FROM attendance a
+          JOIN attendance_statuses ast ON ast.id = a.status_id
+          GROUP BY date_trunc('month', a.date::date)
+          ORDER BY period DESC
+          LIMIT 12
+        `),
+        pgAll(`
+          SELECT d.id, st.label || '-' || d.name AS label
+          FROM divisions d JOIN standards st ON st.id = d.standard_id
+          ORDER BY st.std_number, d.name
+        `),
+      ])
+      const withPercentage = (rows) => rows.map((row) => {
+        const total = Number(row.total_records || 0)
+        const present = Number(row.present_records || 0)
+        return { ...row, total_records: total, present_records: present, pct: total ? Math.round((present / total) * 100) : 0 }
+      })
+      return res.json({
+        month,
+        by_standard: withPercentage(byStandardRaw),
+        by_division: withPercentage(byDivisionRaw),
+        monthly_trend: withPercentage(monthlyTrendRaw),
+        divisions,
+      })
+    } catch (err) {
+      console.warn('[PG /attendance-mgmt/reports]', err.message)
+      return res.status(500).json({ error: 'Could not load attendance reports.' })
+    }
+  }
+
   const byStandard = db.prepare(`
     SELECT st.label AS name,
            COUNT(a.id) AS total_records,

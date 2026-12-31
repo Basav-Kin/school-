@@ -351,7 +351,28 @@ router.post('/staff-attendance', requireRole('Admin'), (req, res) => {
 })
 
 // 8. Attendance Correction Workflow (Admin approval required!)
-router.get('/attendance/corrections', requireRole('Admin', 'Teacher'), (_req, res) => {
+router.get('/attendance/corrections', requireRole('Admin', 'Teacher'), async (_req, res) => {
+  if (isPgConfigured()) {
+    try {
+      const rows = await pgAll(`
+        SELECT c.*, s.full_name AS student_name, a.date,
+               cur.name AS current_status, req.name AS requested_status,
+               u.full_name AS requested_by_name
+        FROM attendance_corrections c
+        JOIN attendance a ON a.id = c.attendance_id
+        JOIN students s ON s.id = a.student_id
+        JOIN attendance_statuses cur ON cur.id = a.status_id
+        JOIN attendance_statuses req ON req.id = c.requested_status_id
+        JOIN users u ON u.id = c.requested_by
+        ORDER BY c.id DESC
+      `)
+      return res.json({ corrections: rows })
+    } catch (err) {
+      console.warn('[PG /extras/attendance/corrections]', err.message)
+      return res.status(500).json({ error: 'Could not load attendance corrections.' })
+    }
+  }
+
   const rows = db.prepare(`
     SELECT c.*, s.full_name AS student_name, a.date, cur.name AS current_status, req.name AS requested_status, u.full_name AS requested_by_name
     FROM attendance_corrections c
